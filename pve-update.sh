@@ -704,7 +704,10 @@ cs_recover() {
     echo -e "${C_RBK}$(ts) STOPPING CT ${ctid}, ROLLING BACK TO ${cs_snap}"
     pct shutdown "$ctid" --timeout 60 --forceStop 1 >/dev/null 2>&1 || pct stop "$ctid" >/dev/null 2>&1
     if [[ "$(pct status "$ctid" 2>/dev/null | awk '{print $2}')" == "stopped" ]]; then
-      zfs rollback "$cs_snap" 2>>"$dir/rollback.err" && rolled=true
+      # -r: a scheduled snapshot (sanoid) taken while the script ran is newer
+      # than ours, and plain rollback refuses to go past it. -r destroys
+      # those, which is right: they hold the half-updated state.
+      zfs rollback -r "$cs_snap" 2>>"$dir/rollback.err" && rolled=true
       # Back up either way: an old rootfs is better than a CT left stopped.
       if [[ "$was_running" == true ]]; then
         pct start "$ctid" >>"$dir/rollback.err" 2>&1 && restarted=true
@@ -1779,8 +1782,8 @@ exit $rc')
     if [[ -n "$dk_down" ]]; then
       ct_error=true; ct_fail_prio=5
       if [[ -n "$dk_snap" ]]; then
-        echo -e "${C_IND}Roll back: pct stop ${ctid}; zfs rollback ${dk_snap}; pct start ${ctid}"
-        add_fail_note "not running after the image update: ${dk_down}; roll back: pct stop ${ctid}; zfs rollback ${dk_snap}; pct start ${ctid}"
+        echo -e "${C_IND}Roll back: pct stop ${ctid}; zfs rollback -r ${dk_snap}; pct start ${ctid} (-r destroys any newer snapshots of it)"
+        add_fail_note "not running after the image update: ${dk_down}; roll back: pct stop ${ctid}; zfs rollback -r ${dk_snap}; pct start ${ctid}"
       else
         add_fail_note "not running after the image update: ${dk_down}; no snapshot to roll back to"
       fi

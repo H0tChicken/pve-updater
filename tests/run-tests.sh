@@ -121,7 +121,7 @@ echo fail > "$S/cs_mode"; touch "$S/oom"
 run
 L=$(logdir)
 check "exit 1"                      equals "$RC" 1
-check "rolled back"                 has "$S/calls.log" "^zfs rollback VM-Pool/subvol-$CT-disk-0@pve-update-"
+check "rolled back with -r"         has "$S/calls.log" "^zfs rollback -r VM-Pool/subvol-$CT-disk-0@pve-update-"
 check "CT running again"            equals "$(cat "$S/status")" running
 check "profilarr running again"     has "$S/running" "^profilarr\.service$"
 check "snapshot removed after rollback" empty "$S/snapshots"
@@ -434,7 +434,7 @@ check "no automatic rollback"       hasnt "$S/calls.log" "^zfs rollback"
 check "CT left running"             equals "$(cat "$S/status")" running
 check "snapshot kept"               has "$S/snapshots" "-docker$"
 check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
-check "push gives the rollback"     has "$S/curl.body" "zfs rollback VM-Pool/subvol-$CT-disk-0@pve-update-[0-9-]+-docker; pct start $CT"
+check "push gives the rollback"     has "$S/curl.body" "zfs rollback -r VM-Pool/subvol-$CT-disk-0@pve-update-[0-9-]+-docker; pct start $CT"
 end
 
 # --- 27. Nothing newer in the registry: no pull, no snapshot -----------------

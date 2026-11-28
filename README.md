@@ -178,12 +178,13 @@ PVE_UPDATE_NTFY_TOKEN=tk_...        # optional, for a protected topic
 
 The file is read as plain `KEY=value` data (never sourced, only these two keys); a value
 already set in the environment wins. Each run sends at most one message, and only when
-something failed:
+something failed or an edited config file needs a look:
 
 | Priority | When |
 |---|---|
 | 5 | A community script failed and something may still be down: the rollback failed (the snapshot is kept), or what the script stopped isn't running again (always checked, rollback or not) |
 | 4 | Something failed but nothing is left down: a community script failed and was rolled back, or the host dist-upgrade, apt/apk or a Docker recreate failed |
+| 3 | Nothing failed, but an upgrade kept a config file you edited and left the package's new default beside it (see *Edited config files* below) |
 
 Skips and holds (low disk, OS mismatch, the major-version guard, a CT deferred by its hook)
 don't push; they're listed on the status board under *SKIPPED — NEEDS ACTION*. A clean run
@@ -192,6 +193,7 @@ push went out. The token goes to `curl` on stdin, so it doesn't appear in the pr
 
 ## Notes
 
+- **Edited config files**: apt runs with `--force-confdef --force-confold` (and `UCF_FORCE_CONFFOLD=1` for ucf-managed files), on the host and in every CT. A config file you never edited takes the package's new version; one you edited is kept, and dpkg saves the package's version next to it as `<file>.dpkg-dist` (`.ucf-dist` for ucf). Without this, an unattended upgrade can't answer dpkg's "modified configuration file" question: it reads end-of-file, the package fails to configure and stays half-installed (`iU`) while the old binary keeps running. After each apt step the run lists every `.dpkg-dist`/`.ucf-dist` under `/etc` created during it: on the card (`KEPT YOUR CONFIG`), on the status board under *CONFIG REVIEW*, and in the ntfy push (P3 on its own, or added to a failure push). Compare the two files (`diff <file> <file>.dpkg-dist`), merge what you want, then delete the `.dpkg-dist`. Community scripts are separate: their `/usr/bin/update` is fed `yes`, which answers that question with the package's version
 - **When Docker containers get recreated**: on `--apply`, a container is recreated only when its image ID differs from the ID its tag points at after the pull. Only that container's compose service is recreated (`docker compose up -d --no-deps <service>`); other services in the same file are left alone. A locally built image is skipped: on the classic image store it has no registry digest and isn't pulled at all, and on the containerd store its pull fails. A failed pull, such as an auth error, a missing repo or Docker Hub's 429, is counted under `UNCHECKED` on the status board. No failed or skipped pull restarts anything. A container not managed by a compose file is reported, not recreated
 - **Docker pinned tags** (e.g. `nginx:1.25.3`) are reported but never auto-updated — change the tag in your compose file first. The status board counts them separately (`PIN`) from images the script actually updated (`IMG`), because only the pinned ones need you to edit a file
 - **Check mode and Docker**: a `--check` run asks each unpinned image's registry whether the tag still resolves to the image you're running, so its count matches what `--apply` would do. It also compares the image each container runs with the one its tag points at locally: a container still on an older image than its local tag (after a manual pull, or an earlier recreate that failed) counts as an update, and `--apply` pulls the tag and recreates the container if the pull succeeds. It's read-only — no layers are downloaded and no container is recreated. If a registry can't be reached (private repo needing auth, locally-built image, or Docker Hub's anonymous rate limit — a sweep of many containers can trip its 429) the image is reported as not checked rather than guessed at, and an `UNCHECKED` counter appears on the status board so `IMG 0` is never mistaken for all-clear. Running `docker login` inside the container raises the Hub limit

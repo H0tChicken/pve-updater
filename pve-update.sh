@@ -515,6 +515,23 @@ NO_PATH_APPS=()
 HOST_PKG=0
 HOST_FAILED=false
 NTFY_NOTE=""         # the push's outcome, for the status board
+CONF_KEPT=()         # "<ct> (<name>): <files>" — edited configs the apply kept
+HOST_CONF_KEPT=""    # the same for the host, as "<file>, <file>"
+
+# An unattended upgrade can't answer dpkg's "configuration file modified"
+# question: with no terminal it reads EOF, the package fails to configure and
+# is left half-installed ('iU') while the old binary keeps running. confdef
+# takes the package's new file wherever you never edited it; confold keeps
+# yours wherever you did, and dpkg saves the package's version beside it as
+# <file>.dpkg-dist. UCF_FORCE_CONFFOLD does the same for files managed by ucf
+# (saved as .ucf-dist). Every kept file is reported (KEPT_PREFIX below), since
+# nothing else would ever say a new default was left unmerged.
+APT_KEEP_CONF="-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+KEPT_PREFIX="PVE_UPDATE_KEPT"
+# Prints one "KEPT_PREFIX <path>" line per .dpkg-dist / .ucf-dist under /etc
+# created after the file named by $m (ctime, because dpkg gives the new file the
+# package's mtime). Runs on the host and, as text, inside each CT.
+KEPT_FIND='find /etc -xdev \( -name "*.dpkg-dist" -o -name "*.ucf-dist" \) -cnewer "$m" -printf "'"$KEPT_PREFIX"' %p\n" 2>/dev/null'
 # Names this run's snapshots and failure-log dirs.
 RUN_ID=$(date -d "@$SCRIPT_START" '+%Y%m%d-%H%M%S')
 HOST_REBOOT=false
@@ -724,6 +741,22 @@ add_fail_note() {
   ct_fail_note="${ct_fail_note:+$ct_fail_note; }$1"
 }
 
+# $1: the .dpkg-dist/.ucf-dist paths an apt run left (one per line). Prints a
+# line per edited config that kept your version; returns 1 when there's none.
+report_kept() {
+  [[ -n "$1" ]] || return 1
+  local f
+  while IFS= read -r f; do
+    [[ -n "$f" ]] || continue
+    echo -e "${C_PKG}${YELLOW}⚠ KEPT YOUR CONFIG${NC} — ${f%.*-dist} (edited); the package's new default is ${f}"
+  done <<< "$1"
+}
+
+# $1: the same paths, as "<edited file>, <edited file>" for the board and push.
+kept_list() {
+  printf '%s\n' "$1" | sed '/^$/d; s/\.\(dpkg\|ucf\)-dist$//' | paste -sd',' - | sed 's/,/, /g'
+}
+
 # Push one ntfy message: <priority> <title> <tags> <body>. The token goes to
 # curl on stdin (-K -) so it never shows up in argv; the body goes in a file
 # so a leading '@' in it can't be read as a file name.
@@ -787,8 +820,10 @@ act_host() {
   # that looked like a hang. Line-buffered so it streams even when piped.
   # Exit status comes from apt-get itself: under pipefail, grep matching
   # nothing would otherwise read as a failed upgrade.
-  local apt_exit ind; ind=$(printf '%b' "$C_IND")
-  DEBIAN_FRONTEND=noninteractive apt-get dist-upgrade -y 2>&1 \
+  local apt_exit ind m kept; ind=$(printf '%b' "$C_IND")
+  m=$(mktemp) || m=""
+  # shellcheck disable=SC2086  # APT_KEEP_CONF is meant to split into its options
+  DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFFOLD=1 apt-get dist-upgrade -y $APT_KEEP_CONF 2>&1 \
     | grep --line-buffered -E '^(Unpacking|Setting up|Errors|E:|Processing|Need to)' \
     | sed -u "s/^/${ind}/"
   apt_exit=${PIPESTATUS[0]}
@@ -797,6 +832,11 @@ act_host() {
   else
     echo -e "${C_PKG}${RED}✖ FAULT — apt dist-upgrade failed (exit $apt_exit)${NC}"
     HOST_FAILED=true
+  fi
+  if [[ -n "$m" ]]; then
+    kept=$(m="$m" bash -c "$KEPT_FIND" | sed -n "s/^$KEPT_PREFIX //p")
+    rm -f "$m"
+    report_kept "$kept" && HOST_CONF_KEPT=$(kept_list "$kept")
   fi
 
   # The upgrade may have staged a new kernel.
@@ -891,17 +931,19 @@ echo "#done"
 # and reads their locals (bash scoping is dynamic), so the column order — which
 # tally_results reads back — lives only here.
 emit_result() {
-  local failed="" skipped="" no_path="" prio=0
+  local failed="" skipped="" no_path="" prio=0 kept=""
   if [[ "$ct_error" == true ]]; then
     failed="$ctid ($ct_hostname)${ct_fail_note:+: $ct_fail_note}"
     prio=${ct_fail_prio:-0}; (( prio > 0 )) || prio=4
   fi
   [[ -n "$ct_skipped" ]] && skipped="$ctid ($ct_hostname): $ct_skipped"
   [[ -n "$ct_no_path" ]] && no_path="$ctid ($ct_hostname): ${ct_no_path%, }"
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$ct_pkg" "$ct_community" \
+  # scan_ct has no ct_conf_kept: only act_ct sets one.
+  [[ -n "${ct_conf_kept:-}" ]] && kept="$ctid ($ct_hostname): ${ct_conf_kept}"
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$ct_pkg" "$ct_community" \
     "$ct_docker_updated" "$ct_docker_pinned" "$ct_docker_unknown" \
     "$ct_app_found" "$ct_app_behind" "$ct_app_unknown" "$failed" "$skipped" "$no_path" \
-    "$ct_todo" "$prio" >> "$results_file"
+    "$ct_todo" "$prio" "$kept" >> "$results_file"
 }
 
 # What act_ct needs from scan_ct, written as 'declare' lines that act_ct sources
@@ -1360,6 +1402,7 @@ act_ct() {
   local ctid="$1"
   local results_file="$2"
   local state_file="$3"
+  local ct_conf_kept=""
   # No state: the CT wasn't running when it was checked.
   [[ -f "$state_file" ]] || return 0
   local CT_START; CT_START=$(date +%s)
@@ -1426,8 +1469,15 @@ act_ct() {
   # the set it listed.
   if [[ "$ct_pkg" -gt 0 && "$pkg_manager" == "apt" ]]; then
     echo -e "${C_PKG}$(ts) APPLYING UPGRADES"
-    local apt_output apt_exit
-    apt_output=$(pct exec "$ctid" -- bash -c "DEBIAN_FRONTEND=noninteractive${extra_env:+ $extra_env} apt-get upgrade -y 2>&1")
+    local apt_output apt_exit kept
+    # One exec: the marker, the upgrade and the KEPT_FIND scan, which has to
+    # run inside the CT to see its /etc. Exits with apt-get's status.
+    # shellcheck disable=SC2016  # $m and $rc expand inside the CT
+    apt_output=$(pct exec "$ctid" -- bash -c 'm=$(mktemp 2>/dev/null) || m=""
+'"DEBIAN_FRONTEND=noninteractive UCF_FORCE_CONFFOLD=1${extra_env:+ $extra_env} apt-get upgrade -y $APT_KEEP_CONF 2>&1"'
+rc=$?
+if [ -n "$m" ]; then '"$KEPT_FIND"'; rm -f "$m"; fi
+exit $rc')
     apt_exit=$?
     echo "$apt_output" | grep -E '^(Unpacking|Setting up|Errors|E:|Processing|Need to)' | sed "s/^/${ind}/"
     if [[ $apt_exit -eq 0 ]]; then
@@ -1437,6 +1487,8 @@ act_ct() {
       ct_error=true
       add_fail_note "apt upgrade failed (exit $apt_exit)"
     fi
+    kept=$(printf '%s\n' "$apt_output" | sed -n "s/^$KEPT_PREFIX //p")
+    report_kept "$kept" && ct_conf_kept=$(kept_list "$kept")
   elif [[ "$ct_pkg" -gt 0 && "$pkg_manager" == "apk" ]]; then
     echo -e "${C_PKG}$(ts) APPLYING UPGRADES"
     pct exec "$ctid" -- sh -c 'apk upgrade --no-cache 2>&1' | sed "s/^/${ind}/"
@@ -1761,9 +1813,9 @@ tally_results() {
   TOTAL_PKG=$HOST_PKG TOTAL_COMMUNITY=0
   TOTAL_DOCKER_UPDATED=0 TOTAL_DOCKER_PINNED=0 TOTAL_DOCKER_UNKNOWN=0
   TOTAL_APP_FOUND=0 TOTAL_APP_BEHIND=0 TOTAL_APP_UNKNOWN=0 TOTAL_TODO_CTS=0
-  FAILED_CTS=() SKIPPED_CTS=() NO_PATH_APPS=() FAIL_PRIO=0
-  local r_pkg r_comm r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio
-  while IFS='|' read -r r_pkg r_comm r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio; do
+  FAILED_CTS=() SKIPPED_CTS=() NO_PATH_APPS=() CONF_KEPT=() FAIL_PRIO=0
+  local r_pkg r_comm r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio r_kept
+  while IFS='|' read -r r_pkg r_comm r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio r_kept; do
     TOTAL_PKG=$((TOTAL_PKG + r_pkg))
     TOTAL_COMMUNITY=$((TOTAL_COMMUNITY + r_comm))
     TOTAL_DOCKER_UPDATED=$((TOTAL_DOCKER_UPDATED + r_dock_upd))
@@ -1777,24 +1829,38 @@ tally_results() {
     (( ${r_prio:-0} > FAIL_PRIO )) && FAIL_PRIO=$r_prio
     [[ -n "$r_skipped" ]] && SKIPPED_CTS+=("$r_skipped")
     [[ -n "$r_no_path" ]] && NO_PATH_APPS+=("$r_no_path")
+    [[ -n "$r_kept" ]] && CONF_KEPT+=("$r_kept")
   done < <(cat "$1" 2>/dev/null)   # none yet: interrupted before any apply job
 }
 
-# One ntfy push per apply run, and only when something failed: P5 when a CT
-# may still be down (a rollback that didn't bring it back, or a snapshot
-# kept), P4 for a failure that was recovered or left nothing down. Skips and
+# One ntfy push per apply run, and only when something failed or an edited
+# config was kept: P5 when a CT may still be down (a rollback that didn't bring
+# it back, or a snapshot kept), P4 for a failure that was recovered or left
+# nothing down, P3 when the only news is kept configs to review. Skips and
 # holds are listed on the board and don't push. A clean run sends nothing.
 # Sets NTFY_NOTE for the board.
 send_failure_push() {
   [[ -n "${PVE_UPDATE_NTFY:-}" ]] || return 0
-  [[ "$HOST_FAILED" == true || ${#FAILED_CTS[@]} -gt 0 ]] || return 0
-  local prio=$FAIL_PRIO body="" nfail=${#FAILED_CTS[@]} title tags f
+  local nkept=${#CONF_KEPT[@]}
+  [[ -n "$HOST_CONF_KEPT" ]] && nkept=$((nkept + 1))
+  [[ "$HOST_FAILED" == true || ${#FAILED_CTS[@]} -gt 0 || $nkept -gt 0 ]] || return 0
+  local prio=$FAIL_PRIO body="" nfail=${#FAILED_CTS[@]} title tags f host
+  host=$(hostname -s 2>/dev/null || echo pve)
   if [[ "$HOST_FAILED" == true ]]; then
     body+="PVE host: dist-upgrade failed"$'\n'; nfail=$((nfail + 1)); (( prio < 4 )) && prio=4
   fi
   for f in "${FAILED_CTS[@]}"; do body+="FAILED ${f}"$'\n'; done
-  title="pve-update on $(hostname -s 2>/dev/null || echo pve): ${nfail} failed"
-  tags="warning"; (( prio >= 5 )) && tags="rotating_light"
+  # Kept configs: the upgrade went through; the package's new default for a
+  # file you edited sits next to it as .dpkg-dist, unmerged.
+  [[ -n "$HOST_CONF_KEPT" ]] && body+="REVIEW PVE host: ${HOST_CONF_KEPT} (new default in <file>.dpkg-dist)"$'\n'
+  for f in "${CONF_KEPT[@]}"; do body+="REVIEW ${f} (new default in <file>.dpkg-dist)"$'\n'; done
+  if (( nfail > 0 )); then
+    title="pve-update on ${host}: ${nfail} failed"
+    tags="warning"; (( prio >= 5 )) && tags="rotating_light"
+  else
+    prio=3; tags="memo"
+    title="pve-update on ${host}: ${nkept} with configs to review"
+  fi
   if ntfy_push "$prio" "$title" "$tags" "${body%$'\n'}"; then
     NTFY_NOTE="${GREEN}✔ SENT${NC} (P${prio})"
   else
@@ -1877,6 +1943,17 @@ print_summary() {
     echo -e " ${CYAN}SKIPPED — NEEDS ACTION${NC}"
     for _s in "${SKIPPED_CTS[@]}"; do
       echo -e "   ${RED}✖${NC} ${_s}"
+    done
+  fi
+
+  # Not failures: the packages upgraded and your edited files stayed. The
+  # package's new default waits beside each one, unmerged, until you look.
+  if [[ -n "$HOST_CONF_KEPT" || ${#CONF_KEPT[@]} -gt 0 ]]; then
+    echo ""
+    echo -e " ${CYAN}CONFIG REVIEW${NC} — your edited file kept; the package's new default is beside it as <file>.dpkg-dist"
+    [[ -n "$HOST_CONF_KEPT" ]] && echo -e "   ${YELLOW}⚠${NC} PVE host: ${HOST_CONF_KEPT}"
+    for _s in "${CONF_KEPT[@]}"; do
+      echo -e "   ${YELLOW}⚠${NC} ${_s}"
     done
   fi
 

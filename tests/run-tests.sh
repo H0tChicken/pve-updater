@@ -361,6 +361,42 @@ check "board marked interrupted"    has "$S/out" "STATUS BOARD // AFTER ACTION �
 check "no push"                     missing "$S/curl.args"
 end
 
+# --- 21. Edited config kept: upgrade succeeds, board + P3 push name it -------
+begin "edited config kept: apt passes confold, board lists it, P3 push"
+touch "$S/apt_pending" "$S/apt_keep"
+run --apply -y --apt-only --no-update-check "$CT"
+check "exit 0"                      equals "$RC" 0
+check "apt keeps edited configs"    has "$S/calls.log" "apt-get upgrade -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold"
+check "ucf keeps them too"          has "$S/calls.log" "UCF_FORCE_CONFFOLD=1"
+check "scan runs in the CT"         has "$S/calls.log" 'cnewer "\$m"'
+check "card says it kept the file"  has "$S/out" "KEPT YOUR CONFIG — /etc/ntfy/server\.yml \(edited\)"
+check "board has a review section"  has "$S/out" "CONFIG REVIEW"
+check "board names CT and file"     has "$S/out" "$CT \(profilarr\): /etc/ntfy/server\.yml$"
+check "not a fault"                 has "$S/out" "FAULT 0"
+check "push is P3"                  has "$S/curl.args" "^Priority: 3$"
+check "push title says review"      has "$S/curl.args" "configs to review"
+check "push names the file"         has "$S/curl.body" "^REVIEW $CT \(profilarr\): /etc/ntfy/server\.yml"
+end
+
+# --- 22. Kept config and a failure: one P4 push carrying both ---------------
+begin "kept config alongside a failed apt: P4 push lists both"
+touch "$S/apt_pending" "$S/apt_keep" "$S/apt_fail"
+run --apply -y --apt-only --no-update-check "$CT"
+check "exit 1"                      equals "$RC" 1
+check "push is P4"                  has "$S/curl.args" "^Priority: 4$"
+check "push lists the failure"      has "$S/curl.body" "^FAILED $CT \(profilarr\): apt upgrade failed"
+check "push lists the review"       has "$S/curl.body" "^REVIEW $CT \(profilarr\): /etc/ntfy/server\.yml"
+end
+
+# --- 23. Clean apt run: no kept files, no review, no push --------------------
+begin "clean apt run: no review section, no push"
+touch "$S/apt_pending"
+run --apply -y --apt-only --no-update-check "$CT"
+check "exit 0"                      equals "$RC" 0
+check "no review section"           hasnt "$S/out" "CONFIG REVIEW"
+check "no push"                     missing "$S/curl.args"
+end
+
 echo ""
 echo "passed: $PASS  failed: $FAIL"
 for n in "${FAILED_NAMES[@]}"; do echo "  ✘ $n"; done

@@ -14,6 +14,8 @@
 #   no_cs             (exists) the CT has no /usr/bin/update
 #   apt_pending       (exists) apt has one upgrade pending
 #   apt_fail          (exists) that upgrade fails with exit 3
+#   apt_keep          (exists) the upgrade keeps an edited /etc/ntfy/server.yml,
+#                     so the in-CT scan prints its .dpkg-dist
 # $FAKE_CT2, when set, is a second CT with nothing to update: it answers the
 # check's questions, and anything else run in it is 'unhandled', so a test
 # notices if the apply step touches it.
@@ -81,8 +83,10 @@ case "$cmd" in
         [[ -f "$S/apt_pending" ]] || exit 1
         echo "Inst libssl3 [3.5.1-1] (3.5.4-1 Debian:13/stable [amd64])" ;;
       *"apt-get upgrade -y"*)
-        [[ -f "$S/apt_fail" ]] && { echo "E: dpkg was interrupted"; exit 3; }
-        echo "Setting up libssl3 (3.5.4-1)" ;;
+        [[ -f "$S/apt_fail" ]] && { [[ -f "$S/apt_keep" ]] && echo "PVE_UPDATE_KEPT /etc/ntfy/server.yml.dpkg-dist"; echo "E: dpkg was interrupted"; exit 3; }
+        echo "Setting up libssl3 (3.5.4-1)"
+        [[ -f "$S/apt_keep" ]] && echo "PVE_UPDATE_KEPT /etc/ntfy/server.yml.dpkg-dist"
+        exit 0 ;;
       "cat /usr/bin/update")
         [[ -f "$S/no_cs" ]] && exit 1
         slug=profilarr; [[ -f "$S/cs_slug" ]] && slug=$(cat "$S/cs_slug")

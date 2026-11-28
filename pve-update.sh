@@ -627,6 +627,32 @@ ct_rootfs_dataset() {
   echo "$ds"
 }
 
+# Roll-back point for the Docker step: one snapshot of CT $1's root disk,
+# taken right before its first recreate (a new image may migrate the app's
+# database on start, and nothing undoes that). Kept after success, because a
+# bad migration can show up days later; the next one for the same CT replaces
+# it. Root disk only (ct_rootfs_dataset): data volumes such as a download disk
+# are left out, a snapshot there would pin every file deleted while it lives.
+# Sets dk_snap (empty when none could be taken); prints into the card.
+docker_snapshot() {
+  local ds old
+  ds=$(ct_rootfs_dataset "$1") || ds=""
+  if [[ -z "$ds" ]]; then
+    echo -e "${C_SNAP}${YELLOW}⚠ NO SNAPSHOT${NC} — root disk is not on ZFS; a broken container update can't be rolled back"
+    return
+  fi
+  if ! zfs snapshot "${ds}@pve-update-${RUN_ID}-docker" 2>/dev/null; then
+    echo -e "${C_SNAP}${YELLOW}⚠ NO SNAPSHOT${NC} — couldn't snapshot ${ds}; a broken container update can't be rolled back"
+    return
+  fi
+  dk_snap="${ds}@pve-update-${RUN_ID}-docker"
+  echo -e "${C_SNAP}$(ts) TAKEN ${dk_snap} (kept until the next container update here)"
+  while IFS= read -r old; do
+    [[ -z "$old" || "$old" == "$dk_snap" ]] && continue
+    zfs destroy "$old" 2>/dev/null && echo -e "${C_SNAP}REMOVED ${old} (previous container-update snapshot)"
+  done < <(zfs list -H -t snapshot -o name -d 1 "$ds" 2>/dev/null | grep -E '@pve-update-[0-9]{8}-[0-9]{6}-docker$')
+}
+
 # Services running in CT $1, one per line (nothing on a CT without systemd).
 ct_running_services() {
   pct exec "$1" -- sh -c 'systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk "{print \$1}"' \
@@ -1519,7 +1545,7 @@ exit $rc')
     cs_t0=$(date +%s)
     cs_before=$(ct_running_services "$ctid")
     if [[ -n "$cs_ds" ]]; then
-      cs_old=$(zfs list -H -t snapshot -o name -d 1 "$cs_ds" 2>/dev/null | grep '@pve-update-' | paste -sd' ' -)
+      cs_old=$(zfs list -H -t snapshot -o name -d 1 "$cs_ds" 2>/dev/null | grep '@pve-update-' | grep -v -- '-docker$' | paste -sd' ' -)
       [[ -n "$cs_old" ]] && echo -e "${C_SNAP}${YELLOW}⚠ LEFT OVER${NC} — snapshot(s) from an earlier run: ${cs_old}"
       if zfs snapshot "${cs_ds}@pve-update-${RUN_ID}" 2>/dev/null; then
         cs_snap="${cs_ds}@pve-update-${RUN_ID}"
@@ -1632,7 +1658,8 @@ exit $rc')
   # =========================================================================
   # 4. DOCKER IMAGE UPDATES  (only the containers the check queued)
   # =========================================================================
-  local item cname cimage pulled=0
+  local item cname cimage pulled=0 dk_snap="" dk_snap_tried=false
+  local -a dk_recreated=()
   for item in "${docker_todo[@]}"; do
     cname="${item%%|*}" cimage="${item#*|}"
     echo -e "${C_DKR}◆ ${WHITE}${cname}${NC} — ${cimage}"
@@ -1707,12 +1734,17 @@ exit $rc')
 
         if [[ "$managed" == "yes" ]]; then
           recreated=true
+          if [[ "$dk_snap_tried" != true ]]; then
+            dk_snap_tried=true
+            docker_snapshot "$ctid"
+          fi
           echo -e "${C_DKR}$(ts) RECREATING ${svc} via ${cf}"
           pct exec "$ctid" -- sh -c 'docker compose -f "$1" up -d --no-deps "$2" 2>&1' \
             _ "$cf" "$svc" </dev/null | sed "s/^/${ind}/"
           local up_exit=${PIPESTATUS[0]}
           if [[ $up_exit -eq 0 ]]; then
             echo -e "${C_IND}${GREEN}✔ RECREATED${NC}"
+            dk_recreated+=("$cname")
           else
             echo -e "${C_IND}${RED}✖ FAULT — recreate failed (exit ${up_exit}); ${cname} is still on the old image${NC}"
             ct_error=true
@@ -1726,6 +1758,34 @@ exit $rc')
       echo -e "${C_IND}${YELLOW}⚠ NOT RECREATED${NC} — no compose file found for ${cname}; new image pulled, recreate the container yourself"
     fi
   done
+
+  # A recreate that "succeeded" can still leave an app that exits or loops
+  # on start (a failed DB migration, a changed config key). Give them a
+  # moment, then require each to be running. Nothing is rolled back
+  # automatically: that means stopping the whole CT, worse than one broken
+  # app. The note carries the snapshot and the exact rollback, so the push
+  # says how to undo it.
+  if [[ ${#dk_recreated[@]} -gt 0 ]]; then
+    sleep 15
+    local dk_state dk_down=""
+    for cname in "${dk_recreated[@]}"; do
+      dk_state=$(pct exec "$ctid" -- sh -c \
+        'docker inspect --format "{{.State.Status}}" "$1" 2>/dev/null' _ "$cname" </dev/null 2>/dev/null)
+      if [[ "$dk_state" != "running" ]]; then
+        echo -e "${C_DKR}${RED}✖ FAULT — ${cname} is ${dk_state:-gone} after the recreate${NC}"
+        dk_down+="${dk_down:+, }${cname} (${dk_state:-gone})"
+      fi
+    done
+    if [[ -n "$dk_down" ]]; then
+      ct_error=true; ct_fail_prio=5
+      if [[ -n "$dk_snap" ]]; then
+        echo -e "${C_IND}Roll back: pct stop ${ctid}; zfs rollback ${dk_snap}; pct start ${ctid}"
+        add_fail_note "not running after the image update: ${dk_down}; roll back: pct stop ${ctid}; zfs rollback ${dk_snap}; pct start ${ctid}"
+      else
+        add_fail_note "not running after the image update: ${dk_down}; no snapshot to roll back to"
+      fi
+    fi
+  fi
 
   # Clean up the images the recreates left unused (timeout after 30s to
   # avoid hangs). Nothing was pulled, nothing new to clean up.

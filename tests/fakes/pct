@@ -16,6 +16,12 @@
 #   apt_fail          (exists) that upgrade fails with exit 3
 #   apt_keep          (exists) the upgrade keeps an edited /etc/ntfy/server.yml,
 #                     so the in-CT scan prints its .dpkg-dist
+#   docker            (exists) the CT runs Docker with one compose-managed
+#                     container 'web' (example/web:latest) whose tag has a
+#                     newer image in the registry
+#   docker_current    (exists) ...but the registry has nothing newer
+#   docker_state      the container's state after a recreate (default running)
+#   pulled/recreated  written by the fake when the apply pulls / recreates
 # $FAKE_CT2, when set, is a second CT with nothing to update: it answers the
 # check's questions, and anything else run in it is 'unhandled', so a test
 # notices if the apply step touches it.
@@ -115,7 +121,20 @@ case "$cmd" in
       *"create-lxc-"*)                printf '==> /tmp/create-lxc-5628e15f.log.errinfo <==\nEXIT_CODE=137\n' ;;
       *"journalctl"*)                 echo "Oct 22 18:24:38 profilarr systemd[1]: Stopped profilarr.service" ;;
       *"touch /tmp/.pve_update_stamp_"*|*"rm -f"*) exit 0 ;;
-      *"command -v docker"*)          echo no ;;
+      *"command -v docker"*)          [[ -f "$S/docker" ]] && echo yes || echo no ;;
+      *"docker ps -q"*)               echo "web|example/web:latest" ;;
+      *"find /opt /root /home /srv /var"*) echo "/opt/stacks/web/docker-compose.yml" ;;
+      *"{{index .RepoDigests 0}}"*)   echo "example/web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ;;
+      *"imagetools inspect"*)
+        if [[ -f "$S/docker_current" ]]; then echo "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"; else echo "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"; fi ;;
+      *"{{.State.Status}}"*)          if [[ -f "$S/docker_state" ]]; then cat "$S/docker_state"; else echo running; fi ;;
+      *"{{.Image}}"*)                 echo "sha256:old" ;;
+      *"{{.Id}}"*)                    if [[ -f "$S/pulled" ]]; then echo "sha256:new"; else echo "sha256:old"; fi ;;
+      *"docker pull"*)                touch "$S/pulled"; echo "Status: Downloaded newer image for example/web:latest" ;;
+      *"com.docker.compose.service"*) echo web ;;
+      *"compose -f"*"ps --format"*)   echo yes ;;
+      *"up -d --no-deps"*)            touch "$S/recreated"; echo " Container web  Recreated" ;;
+      *"docker image prune"*)         exit 0 ;;
       *) unhandled exec "$line" ;;
     esac
     ;;

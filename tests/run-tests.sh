@@ -397,6 +397,64 @@ check "no review section"           hasnt "$S/out" "CONFIG REVIEW"
 check "no push"                     missing "$S/curl.args"
 end
 
+# --- 24. Docker image update: snapshot first, kept after success, quiet ------
+begin "docker update: root-disk snapshot before the recreate, kept, no push"
+touch "$S/docker" "$S/no_cs"
+run
+check "exit 0"                      equals "$RC" 0
+check "container recreated"         exists "$S/recreated"
+check "snapshot named -docker"      has "$S/calls.log" "^zfs snapshot VM-Pool/subvol-$CT-disk-0@pve-update-[0-9]{8}-[0-9]{6}-docker$"
+check "snapshot before the recreate" equals \
+  "$(awk '/^zfs snapshot / {print "snap"} /up -d --no-deps/ {print "up"}' "$S/calls.log" | paste -sd'|' -)" "snap|up"
+check "snapshot kept"               has "$S/snapshots" "@pve-update-.*-docker$"
+check "card names it"               has "$S/out" "TAKEN VM-Pool/subvol-$CT-disk-0@pve-update-.*-docker \(kept until"
+check "state checked after"         has "$S/calls.log" "State.Status"
+check "no push"                     missing "$S/curl.args"
+end
+
+# --- 25. The previous container-update snapshot is replaced, others kept ----
+begin "docker update: older -docker snapshot destroyed, unrelated ones kept"
+touch "$S/docker" "$S/no_cs"
+printf '%s\n' "VM-Pool/subvol-$CT-disk-0@pve-update-20261101-010101-docker" "VM-Pool/subvol-$CT-disk-0@manual-keep" > "$S/snapshots"
+run
+check "exit 0"                      equals "$RC" 0
+check "old one destroyed"           hasnt "$S/snapshots" "20261101-010101-docker"
+check "manual one kept"             has "$S/snapshots" "@manual-keep$"
+check "new one kept"                equals "$(grep -c -- '-docker$' "$S/snapshots")" 1
+check "card says it removed it"     has "$S/out" "REMOVED VM-Pool/subvol-$CT-disk-0@pve-update-20261101-010101-docker"
+end
+
+# --- 26. Container not running after the recreate: FAULT, P5, rollback text --
+begin "container restarting after its update: FAULT, P5 push with the rollback"
+touch "$S/docker" "$S/no_cs"; echo restarting > "$S/docker_state"
+run
+check "exit 1"                      equals "$RC" 1
+check "card says so"                has "$S/out" "FAULT — web is restarting after the recreate"
+check "no automatic rollback"       hasnt "$S/calls.log" "^zfs rollback"
+check "CT left running"             equals "$(cat "$S/status")" running
+check "snapshot kept"               has "$S/snapshots" "-docker$"
+check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
+check "push gives the rollback"     has "$S/curl.body" "zfs rollback VM-Pool/subvol-$CT-disk-0@pve-update-[0-9-]+-docker; pct start $CT"
+end
+
+# --- 27. Nothing newer in the registry: no pull, no snapshot -----------------
+begin "docker up to date: no snapshot, nothing recreated"
+touch "$S/docker" "$S/no_cs" "$S/docker_current"
+run
+check "exit 0"                      equals "$RC" 0
+check "no snapshot"                 hasnt "$S/calls.log" "^zfs snapshot"
+check "not recreated"               missing "$S/recreated"
+end
+
+# --- 28. Root disk not on ZFS: says so, still updates -----------------------
+begin "docker update on a non-ZFS root disk: NO SNAPSHOT, recreated anyway"
+touch "$S/docker" "$S/no_cs"; rm -f "$S/zfs_ds"
+run
+check "exit 0"                      equals "$RC" 0
+check "says no snapshot"            has "$S/out" "NO SNAPSHOT — root disk is not on ZFS"
+check "container recreated"         exists "$S/recreated"
+end
+
 echo ""
 echo "passed: $PASS  failed: $FAIL"
 for n in "${FAILED_NAMES[@]}"; do echo "  ✘ $n"; done

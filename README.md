@@ -8,6 +8,7 @@ A single-file Proxmox VE update script that checks and applies updates across th
 - **LXC containers** — apt (Debian/Ubuntu) and apk (Alpine) package upgrades, run in parallel
 - **\*arr apps** — reports Sonarr/Radarr/Prowlarr/Lidarr/Readarr/Whisparr versions against the newest build their own updater offers
 - **Community scripts** — never run. A CT with a [community-scripts](https://community-scripts.github.io/ProxmoxVE/) `/usr/bin/update` gets a `COMMUNITY SCRIPT FOUND — not run` line on its card and is listed under *SKIPPED — NEEDS ACTION*, so the app isn't silently left behind: update it by hand or move it to apt/Docker
+- **Homebridge** — in a CT with the official `homebridge` apt package, updates Homebridge and its plugins (the npm dependencies in `/var/lib/homebridge`) to npm's `latest`, restarts it and checks every plugin and child bridge came back; a failure rolls the CT back to a snapshot taken first
 - **Docker** — pulls new images and recreates, via compose, only the containers still running an older image; warns on pinned version tags
 
 New containers are discovered automatically. VMs (`qm`) are not handled.
@@ -182,11 +183,11 @@ something failed or an edited config file needs a look:
 
 | Priority | When |
 |---|---|
-| 5 | Something may still be down: a container isn't running 15 s after its image update (the push carries the rollback command) |
-| 4 | Something failed but nothing is left down: the host dist-upgrade, apt/apk or a Docker recreate failed |
+| 5 | Something may still be down: a container isn't running 15 s after its image update (the push carries the rollback command); or a Homebridge update failed and the rollback didn't bring the CT back (the CT wouldn't stop or start, the rollback failed and the snapshot is kept, or a service that ran before is still down) |
+| 4 | Something failed but nothing is left down: a Homebridge update failed and was rolled back (or there was no snapshot and nothing is down), or the host dist-upgrade, apt/apk or a Docker recreate failed |
 | 3 | Nothing failed, but an upgrade kept a config file you edited and left the package's new default beside it (see *Edited config files* below) |
 
-Skips (a community script found, a CT deferred by its hook or stopped since the check)
+Skips (a community script found, a held Homebridge or plugin major, a CT deferred by its hook or stopped since the check)
 don't push; they're listed on the status board under *SKIPPED — NEEDS ACTION*. A clean run
 sends nothing, and check runs never push. The status board's `NTFY` line says whether the
 push went out. The token goes to `curl` on stdin, so it doesn't appear in the process list.
@@ -200,12 +201,14 @@ push went out. The token goes to `curl` on stdin, so it doesn't appear in the pr
 - **Check mode and Docker**: a `--check` run asks each unpinned image's registry whether the tag still resolves to the image you're running, so its count matches what `--apply` would do. It also compares the image each container runs with the one its tag points at locally: a container still on an older image than its local tag (after a manual pull, or an earlier recreate that failed) counts as an update, and `--apply` pulls the tag and recreates the container if the pull succeeds. It's read-only — no layers are downloaded and no container is recreated. If a registry can't be reached (private repo needing auth, locally-built image, or Docker Hub's anonymous rate limit — a sweep of many containers can trip its 429) the image is reported as not checked rather than guessed at, and an `UNCHECKED` counter appears on the status board so `IMG 0` is never mistaken for all-clear. Running `docker login` inside the container raises the Hub limit
 - **Reboots** are never triggered automatically — the script flags when one is needed and which kernel to boot into
 - **Homebridge** containers: `UPDATE_HOMEBRIDGE_FORCE=1` is set only on containers where `dpkg -s homebridge` confirms the package is installed, so the homebridge package's "must not be upgraded from the UI Terminal" guard doesn't block non-interactive upgrades. Other containers are left alone
+- **Homebridge updates**: only in a CT where `dpkg -s homebridge` confirms the official apt package (its Node and npm in `/opt/homebridge` are used) and `/var/lib/homebridge/node_modules/homebridge` exists. The apt package itself (Node + the UI) is upgraded by apt as before; this step covers what the Homebridge UI's update buttons do: Homebridge and every plugin in `/var/lib/homebridge/package.json`. The check asks npm (`npm view <name>@latest`, read-only) and shows each as `CURRENT`, `PENDING`, `HELD`, `LOCAL BUILD` or `NOT CHECKED`. Rules: only the `latest` dist-tag, never beta; a Homebridge **major** is never installed (`HELD`, update it by hand: majors break plugins); a plugin's new major is installed only when its `engines` accept the Homebridge this run leaves behind and the CT's Node, otherwise `HELD` (minor/patch releases always install); a dependency whose spec isn't a version range (`file:`, a tarball, git, a URL, a dist-tag) is a local or forked build and is never looked up or touched. Holds are listed under *SKIPPED — NEEDS ACTION*. The apply takes `zfs snapshot <rootfs>@pve-update-<run>-homebridge` (kept until the next Homebridge update in that CT, like the Docker one), runs one `npm install --omit=dev --save <name>@<ver> ...` in `/var/lib/homebridge` as the directory's owner (the UI's own command), restarts `homebridge`, and waits up to two minutes for: the service active, a new `Started Homebridge v<expected>` line, `Loaded plugin: <name>@<ver>` for every plugin, no `ERROR LOADING PLUGIN`, and every `Initializing child bridge` matched by `Child bridge started successfully`. The check reads the log from its last start line, so a log truncated on restart can't fool it. If npm fails, the restart fails or the check doesn't pass, the evidence goes to `/var/log/pve-update/<run>-ct<id>-homebridge/` (`npm.log`, `homebridge-after.log`, the CT's journal, services, any OOM kill), the CT is stopped, rolled back (`zfs rollback -r`), started, and what ran before must run again; the outcome sets the push priority (see the table above)
 - **\*arr app versions**: for each app at `/var/lib/<app>/config.xml`, both modes ask the app's own API (on the CT's loopback, with the key from `config.xml`, which never leaves the CT and is never printed) what it runs and which builds its updater offers, and print `running ━▶ newest`. This only reports; nothing is updated through the API. It also says what keeps the app current: its built-in updater (when *Automatic* is on), its package, or nothing. The *arr apps install no updates on their own on Linux unless *Automatic* is turned on in Settings → General → Updates, so an app with that off is listed under `NO AUTOMATIC APP UPDATES`. The update list comes from servarr.com; if that can't be reached, or the CT has no `curl`, the app is counted under `ARR UNCHECKED`. The `ARR` counters on the status board only appear on hosts that run an *arr app
 
 ## Tests
 
-`tests/run-tests.sh` runs the script against one fake CT: apt and Docker updates, failures and
-the ntfy push, the community-script warning, plus the two-step apply (the no-terminal refusal, nothing to
+`tests/run-tests.sh` runs the script against one fake CT: apt, Docker and Homebridge updates,
+failures, the Homebridge verification and rollback, the ntfy push, the community-script warning,
+plus the two-step apply (the no-terminal refusal, nothing to
 apply, an untouched CT, a hook deferral). `pct`, `zfs`, `pvesm`, `curl` and `journalctl` are
 test doubles, and `PATH` holds only those plus `/usr/bin:/bin`, so the real `pct`/`zfs`/`pvesm`
 (in `/usr/sbin`) can't be reached and nothing on the host or in a real CT is touched. The script
@@ -213,4 +216,11 @@ insists on root, so run it as root on the PVE host or any Linux box with bash 4+
 
 ```bash
 sudo bash tests/run-tests.sh      # KEEP=1 keeps a failing scenario's state dir
+```
+
+The Homebridge decision script (`HB_PROBE`, Node, embedded in `pve-update.sh`) has its own
+tests against a fake registry; they need only Node ≥ 22, no root:
+
+```bash
+node --test tests/hb-probe.test.mjs
 ```

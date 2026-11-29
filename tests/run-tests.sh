@@ -414,6 +414,156 @@ check "exit 0"                      equals "$RC" 0
 check "no probe"                    hasnt "$S/calls.log" "#owner\|"
 end
 
+# A Homebridge CT for the apply scenarios: core 2.5.0 → 2.5.1 and lutron
+# 3.2.3 → 3.2.4 queued, hubspace a local build; homebridge.service runs; the
+# log before the restart shows the old versions, after it the new ones.
+hb_apply_setup() {
+  touch "$S/hb"
+  cat > "$S/hb_probe" <<'EOF'
+#owner|homebridge|/home/homebridge
+pkg|homebridge|2.5.0|2.5.1|update|
+pkg|@homebridge-plugins/homebridge-lutron|3.2.3|3.2.4|update|
+pkg|@xenuiswatching/homebridge-hubspace|2.3.3||local|installed from file — not updated
+#done
+EOF
+  hb_log 2.5.0 3.2.3 100 10:12 > "$S/hb_log_before"
+  hb_log 2.5.1 3.2.4 200 10:15 > "$S/hb_log_after"
+  echo homebridge.service >> "$S/fs/enabled"; echo homebridge.service >> "$S/running"
+}
+hb_log() {  # core lutron pid time
+  printf '[11/29/2026, %s:43 AM] [HB Supervisor] [SUCCESS] Started Homebridge v%s with PID: %s.\n' "$4" "$1" "$3"
+  printf '[11/29/2026, %s:46 AM] Loaded plugin: @homebridge-plugins/homebridge-lutron@%s\n' "$4" "$2"
+  printf '[11/29/2026, %s:46 AM] Loaded plugin: @xenuiswatching/homebridge-hubspace@2.3.3\n' "$4"
+  printf '[11/29/2026, %s:46 AM] [Lutron] Initializing child bridge 0E:44:7D:71:90:6E\n' "$4"
+  printf '[11/29/2026, %s:47 AM] [Lutron] Child bridge started successfully (plugin v%s).\n' "$4" "$2"
+}
+hblogdir() { find "$S/logs" -maxdepth 1 -name "*-ct$CT-homebridge" 2>/dev/null | head -n1; }
+order() { awk '/^zfs snapshot / {print "snap"} /apt-get upgrade -y/ {print "apt"} /npm install/ {print "npm"} /systemctl restart homebridge/ {print "restart"}' "$S/calls.log" | paste -sd'|' -; }
+
+# --- 37. Homebridge update: snapshot, install, restart, verified, kept -------
+begin "homebridge update: snapshot, npm install as the owner, restart, verified, snapshot kept"
+hb_apply_setup; touch "$S/apt_pending"
+run
+check "exit 0"                      equals "$RC" 0
+check "snapshot named -homebridge"  has "$S/calls.log" "^zfs snapshot VM-Pool/subvol-$CT-disk-0@pve-update-[0-9]{8}-[0-9]{6}-homebridge$"
+check "apt, snapshot, npm, restart" equals "$(order)" "apt|snap|npm|restart"
+check "installs as the owner"       has "$S/calls.log" "runuser -u homebridge -- env HOME=/home/homebridge "
+check "installs exactly the queue"  has "$S/calls.log" "npm install --omit=dev --save .* _ homebridge@2\.5\.1 @homebridge-plugins/homebridge-lutron@3\.2\.4$"
+check "card says updated"           has "$S/out" "UPDATED — homebridge@2\.5\.1 @homebridge-plugins/homebridge-lutron@3\.2\.4"
+check "snapshot kept"               has "$S/snapshots" "@pve-update-.*-homebridge$"
+check "no rollback"                 hasnt "$S/calls.log" "^zfs rollback"
+check "no push"                     missing "$S/curl.args"
+end
+
+# --- 38. npm fails: no restart, rolled back, P4 ------------------------------
+begin "homebridge npm failure: no restart, evidence kept, rolled back, P4"
+hb_apply_setup; echo fail > "$S/hb_npm"
+run
+L=$(hblogdir)
+check "exit 1"                      equals "$RC" 1
+check "never restarted"             hasnt "$S/calls.log" "systemctl restart homebridge"
+check "rolled back with -r"         has "$S/calls.log" "^zfs rollback -r VM-Pool/subvol-$CT-disk-0@pve-update-.*-homebridge$"
+check "CT running again"            equals "$(cat "$S/status")" running
+check "homebridge running again"    has "$S/running" "^homebridge\.service$"
+check "snapshot destroyed"          hasnt "$S/snapshots" "-homebridge$"
+check "npm output kept"             has "$L/npm.log" "ENOENT"
+check "summary written"             exists "$L/summary.txt"
+check "push is P4"                  has "$S/curl.args" "^Priority: 4$"
+check "push says why"               has "$S/curl.body" "homebridge update failed \(npm exit 254\); rolled back"
+end
+
+# --- 39. A plugin fails to load after the restart: rolled back, P4 ------------
+begin "homebridge plugin load error after the update: rolled back, P4"
+hb_apply_setup
+printf '[11/29/2026, 10:15:46 AM] ERROR LOADING PLUGIN @homebridge-plugins/homebridge-lutron:\n' >> "$S/hb_log_after"
+run
+check "exit 1"                      equals "$RC" 1
+check "rolled back"                 has "$S/calls.log" "^zfs rollback -r .*-homebridge$"
+check "push is P4"                  has "$S/curl.args" "^Priority: 4$"
+check "push names it"               has "$S/curl.body" "ERROR LOADING PLUGIN @homebridge-plugins/homebridge-lutron"
+check "after-log kept"              has "$(hblogdir)/homebridge-after.log" "ERROR LOADING PLUGIN"
+end
+
+# --- 40. A child bridge doesn't come up: rolled back, P4 ----------------------
+begin "homebridge child bridge missing after the update: rolled back, P4"
+hb_apply_setup
+printf '[11/29/2026, 10:15:46 AM] [HomeConnect] Initializing child bridge 0E:96:17:12:B3:99\n' >> "$S/hb_log_after"
+run
+check "exit 1"                      equals "$RC" 1
+check "rolled back"                 has "$S/calls.log" "^zfs rollback -r .*-homebridge$"
+check "push names it"               has "$S/curl.body" "child bridges started: 1 of 2"
+end
+
+# --- 41. No new start in the log (truncated, old line only): rolled back -----
+begin "homebridge log shows no new start after the restart: rolled back, P4"
+hb_apply_setup; cp "$S/hb_log_before" "$S/hb_log_after"
+run
+check "exit 1"                      equals "$RC" 1
+check "rolled back"                 has "$S/calls.log" "^zfs rollback -r .*-homebridge$"
+check "push names it"               has "$S/curl.body" "no new start in its log"
+end
+
+# --- 42. Restart fails: rolled back, P4 ---------------------------------------
+begin "homebridge restart fails: rolled back, P4"
+hb_apply_setup; touch "$S/hb_restart_fail"
+run
+check "exit 1"                      equals "$RC" 1
+check "rolled back"                 has "$S/calls.log" "^zfs rollback -r .*-homebridge$"
+check "push names it"               has "$S/curl.body" "homebridge didn't restart"
+end
+
+# --- 43. Root disk not on ZFS and npm fails: nothing to roll back to, P4 -----
+begin "homebridge failure on a non-ZFS root disk: NO SNAPSHOT, not rolled back, P4"
+hb_apply_setup; echo fail > "$S/hb_npm"; rm -f "$S/zfs_ds"
+run
+check "exit 1"                      equals "$RC" 1
+check "says no snapshot"            has "$S/out" "NO SNAPSHOT — root disk is not on ZFS"
+check "no rollback"                 hasnt "$S/calls.log" "^zfs rollback"
+check "push is P4"                  has "$S/curl.args" "^Priority: 4$"
+check "push says not rolled back"   has "$S/curl.body" "not rolled back \(no snapshot\)"
+end
+
+# --- 44. CT won't stop for the rollback: snapshot kept, P5 --------------------
+begin "homebridge failure, CT won't stop: no rollback, snapshot kept, P5"
+hb_apply_setup; echo fail > "$S/hb_npm"; touch "$S/fail_stop"
+run
+check "exit 1"                      equals "$RC" 1
+check "no rollback"                 hasnt "$S/calls.log" "^zfs rollback"
+check "snapshot kept"               has "$S/snapshots" "-homebridge$"
+check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
+check "push says snapshot kept"     has "$S/curl.body" "snapshot kept"
+end
+
+# --- 45. Rolled back but the CT won't start: P5 -------------------------------
+begin "homebridge failure, rolled back but the CT won't start: P5"
+hb_apply_setup; echo fail > "$S/hb_npm"; touch "$S/fail_start"
+run
+check "exit 1"                      equals "$RC" 1
+check "rolled back"                 has "$S/calls.log" "^zfs rollback -r .*-homebridge$"
+check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
+check "push says it didn't start"   has "$S/curl.body" "didn't start"
+end
+
+# --- 46. The previous Homebridge snapshot is replaced, others kept ------------
+begin "homebridge update: older -homebridge snapshot destroyed, unrelated ones kept"
+hb_apply_setup
+printf '%s\n' "VM-Pool/subvol-$CT-disk-0@pve-update-20261101-010101-homebridge" "VM-Pool/subvol-$CT-disk-0@manual-keep" > "$S/snapshots"
+run
+check "exit 0"                      equals "$RC" 0
+check "old one destroyed"           hasnt "$S/snapshots" "20261101-010101-homebridge"
+check "manual one kept"             has "$S/snapshots" "@manual-keep$"
+check "new one kept"                equals "$(grep -c -- '-homebridge$' "$S/snapshots")" 1
+end
+
+# --- 47. A P5 from Docker isn't lowered by a recovered Homebridge failure ----
+begin "docker P5 and a rolled-back homebridge failure in one CT: push stays P5"
+hb_apply_setup; echo fail > "$S/hb_npm"; touch "$S/docker"; echo restarting > "$S/docker_state"
+run
+check "exit 1"                      equals "$RC" 1
+check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
+check "push names both"             has "$S/curl.body" "web \(restarting\).*homebridge update failed"
+end
+
 echo ""
 echo "passed: $PASS  failed: $FAIL"
 for n in "${FAILED_NAMES[@]}"; do echo "  ✘ $n"; done

@@ -21,6 +21,11 @@
 #   hb                (exists) the homebridge apt package is installed
 #   hb_probe          what the Homebridge check prints (default: Homebridge
 #                     2.5.1 current); hb_probe_exit: exit with that code instead
+#   hb_npm            what 'npm install' does: ok (default) | fail (exit 254)
+#   hb_log_before     homebridge.log (from its last start) before the restart,
+#   hb_log_after      ...and after it; hb_active: 'systemctl is-active' (active)
+#   hb_restart_fail   (exists) 'systemctl restart homebridge' fails
+#   hb_restarted      written by the fake when Homebridge is restarted
 #   pulled/recreated  written by the fake when the apply pulls / recreates
 # $FAKE_CT2, when set, is a second CT with nothing to update: it answers the
 # check's questions, and anything else run in it is 'unhandled', so a test
@@ -102,6 +107,17 @@ case "$cmd" in
         [[ -f "$S/cs" ]] || exit 1
         slug=profilarr
         printf '#!/usr/bin/env bash\nexport SCRIPT_SLUG="%s"\nexport UPDATE_SCRIPT_NAME="%s"\n' "$slug" "$slug" ;;
+      *"npm install --omit=dev --save"*)
+        if [[ "$(cat "$S/hb_npm" 2>/dev/null)" == fail ]]; then
+          echo "npm error code ENOENT"; echo "npm error path /tmp/missing.tgz"; exit 254
+        fi
+        echo "changed 2 packages in 6s" ;;
+      *"systemctl restart homebridge"*)
+        [[ -f "$S/hb_restart_fail" ]] && exit 1
+        touch "$S/hb_restarted" ;;
+      *"Started Homebridge v"*)
+        echo "active=$(cat "$S/hb_active" 2>/dev/null || echo active)"
+        if [[ -f "$S/hb_restarted" ]]; then cat "$S/hb_log_after" 2>/dev/null; else cat "$S/hb_log_before" 2>/dev/null; fi ;;
       *'#owner|'*)                    # the Homebridge check (its JS also says #done)
         [[ -f "$S/hb_probe_exit" ]] && exit "$(cat "$S/hb_probe_exit")"
         if [[ -f "$S/hb_probe" ]]; then cat "$S/hb_probe"

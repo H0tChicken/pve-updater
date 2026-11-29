@@ -119,6 +119,7 @@ C_DKR="${BAR} ${CYAN}DKR${NC}  "
 C_HB="${BAR} ${CYAN}HB${NC}   "
 C_HOOK="${BAR} ${CYAN}HOOK${NC} "
 C_SNAP="${BAR} ${CYAN}SNAP${NC} "
+C_RBK="${BAR} ${CYAN}RBK${NC}  "
 C_SYS="${BAR} ${CYAN}SYS${NC}  "
 C_IND="${BAR}      "
 
@@ -622,30 +623,169 @@ ct_rootfs_dataset() {
   echo "$ds"
 }
 
-# Roll-back point for the Docker step: one snapshot of CT $1's root disk,
-# taken right before its first recreate (a new image may migrate the app's
-# database on start, and nothing undoes that). Kept after success, because a
-# bad migration can show up days later; the next one for the same CT replaces
-# it. Root disk only (ct_rootfs_dataset): data volumes such as a download disk
-# are left out, a snapshot there would pin every file deleted while it lives.
-# Sets dk_snap (empty when none could be taken); prints into the card.
-docker_snapshot() {
+# Roll-back point for an apply step: one snapshot of CT $1's root disk,
+# <ds>@pve-update-<run>-$2, taken right before the step changes anything ($3
+# names the step in the card: "container update", "Homebridge update"). A new
+# image or package may migrate the app's data on start, and nothing else undoes
+# that. Kept after success, because a bad migration can show up days later; the
+# next one for the same step in the same CT replaces it. Root disk only
+# (ct_rootfs_dataset): data volumes such as a download disk are left out, a
+# snapshot there would pin every file deleted while it lives. Sets step_snap
+# (empty when none could be taken); prints into the card.
+rootfs_snapshot() {
   local ds old
+  step_snap=""
   ds=$(ct_rootfs_dataset "$1") || ds=""
   if [[ -z "$ds" ]]; then
-    echo -e "${C_SNAP}${YELLOW}⚠ NO SNAPSHOT${NC} — root disk is not on ZFS; a broken container update can't be rolled back"
+    echo -e "${C_SNAP}${YELLOW}⚠ NO SNAPSHOT${NC} — root disk is not on ZFS; a broken $3 can't be rolled back"
     return
   fi
-  if ! zfs snapshot "${ds}@pve-update-${RUN_ID}-docker" 2>/dev/null; then
-    echo -e "${C_SNAP}${YELLOW}⚠ NO SNAPSHOT${NC} — couldn't snapshot ${ds}; a broken container update can't be rolled back"
+  if ! zfs snapshot "${ds}@pve-update-${RUN_ID}-$2" 2>/dev/null; then
+    echo -e "${C_SNAP}${YELLOW}⚠ NO SNAPSHOT${NC} — couldn't snapshot ${ds}; a broken $3 can't be rolled back"
     return
   fi
-  dk_snap="${ds}@pve-update-${RUN_ID}-docker"
-  echo -e "${C_SNAP}$(ts) TAKEN ${dk_snap} (kept until the next container update here)"
+  step_snap="${ds}@pve-update-${RUN_ID}-$2"
+  echo -e "${C_SNAP}$(ts) TAKEN ${step_snap} (kept until the next $3 here)"
   while IFS= read -r old; do
-    [[ -z "$old" || "$old" == "$dk_snap" ]] && continue
-    zfs destroy "$old" 2>/dev/null && echo -e "${C_SNAP}REMOVED ${old} (previous container-update snapshot)"
-  done < <(zfs list -H -t snapshot -o name -d 1 "$ds" 2>/dev/null | grep -E '@pve-update-[0-9]{8}-[0-9]{6}-docker$')
+    [[ -z "$old" || "$old" == "$step_snap" ]] && continue
+    zfs destroy "$old" 2>/dev/null && echo -e "${C_SNAP}REMOVED ${old} (previous $3 snapshot)"
+  done < <(zfs list -H -t snapshot -o name -d 1 "$ds" 2>/dev/null | grep -E "@pve-update-[0-9]{8}-[0-9]{6}-$2\$")
+}
+
+# Services running in CT $1, one per line (nothing on a CT without systemd).
+ct_running_services() {
+  pct exec "$1" -- sh -c 'systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk "{print \$1}"' \
+    </dev/null 2>/dev/null
+}
+
+# Lines of $1 that aren't in $2 (both newline-separated lists).
+list_minus() {
+  comm -23 <(printf '%s\n' "$1" | sed '/^$/d' | sort -u) <(printf '%s\n' "$2" | sed '/^$/d' | sort -u)
+}
+
+# After an apply step failed in a CT: keep the evidence, roll the root disk back
+# to the step's snapshot ($1, may be empty), start the CT, and check that what
+# was running before the step ($4, from ct_running_services at time $5) runs
+# again. $2 says what failed, $3 is the evidence dir (the caller has put its own
+# files there). Reads act_ct's ctid and ct_hostname; adds to ct_fail_note and
+# raises ct_fail_prio (never lowers it). Prints into act_ct's card.
+# The evidence goes first because the rollback wipes it from inside the CT.
+# A rollback restarts the whole CT and loses what it wrote since the snapshot.
+ct_rollback() {
+  local snap="$1" what="$2" dir="$3" before="$4" t0="$5"
+  local after down oom=false prio
+  after=$(ct_running_services "$ctid")
+  down=$(list_minus "$before" "$after")
+  pct exec "$ctid" -- sh -c "command -v journalctl >/dev/null && journalctl --no-pager -q -S @$t0 | tail -n 1000" \
+    </dev/null > "$dir/ct-journal.txt" 2>&1
+  # A cgroup OOM kill names the CT on the line before the kill itself.
+  journalctl -k --no-pager -q -S "@$t0" 2>/dev/null | grep -A1 -E "oom_memcg=/lxc/${ctid}([,/]|$)" > "$dir/kernel.txt"
+  [[ -s "$dir/kernel.txt" ]] && oom=true
+  {
+    echo "running before the update:";  printf '%s\n' "$before" | sed '/^$/d; s/^/  /'
+    echo "running after it failed:";     printf '%s\n' "$after" | sed '/^$/d; s/^/  /'
+    echo "stopped since:";               printf '%s\n' "$down" | sed '/^$/d; s/^/  /'
+  } > "$dir/services.txt"
+
+  local rolled=false restarted=false was_running=false
+  # Only a CT this stops itself gets started again: one someone else stopped
+  # while the script ran stays stopped.
+  [[ "$(pct status "$ctid" 2>/dev/null | awk '{print $2}')" == "running" ]] && was_running=true
+  if [[ -n "$snap" ]]; then
+    echo -e "${C_RBK}$(ts) STOPPING CT ${ctid}, ROLLING BACK TO ${snap}"
+    pct shutdown "$ctid" --timeout 60 --forceStop 1 >/dev/null 2>&1 || pct stop "$ctid" >/dev/null 2>&1
+    if [[ "$(pct status "$ctid" 2>/dev/null | awk '{print $2}')" == "stopped" ]]; then
+      # -r: a scheduled snapshot (sanoid) taken while the script ran is newer
+      # than ours, and plain rollback refuses to go past it. -r destroys
+      # those, which is right: they hold the half-updated state.
+      zfs rollback -r "$snap" 2>>"$dir/rollback.err" && rolled=true
+      # Back up either way: an old root disk is better than a CT left stopped.
+      if [[ "$was_running" == true ]]; then
+        pct start "$ctid" >>"$dir/rollback.err" 2>&1 && restarted=true
+      fi
+      [[ "$rolled" == true ]] && zfs destroy "$snap" 2>>"$dir/rollback.err"
+    fi
+  fi
+
+  # Wait up to a minute for what had stopped to come back. Without a rollback
+  # nothing was restarted, so there's nothing to wait for.
+  local ct_up=false still="$down" i
+  for (( i = 0; i < 12; i++ )); do
+    (( i > 0 )) && sleep 5
+    if [[ "$(pct status "$ctid" 2>/dev/null | awk '{print $2}')" != "running" ]]; then
+      [[ "$restarted" == true ]] && continue   # still booting
+      break
+    fi
+    ct_up=true
+    still=$(list_minus "$down" "$(ct_running_services "$ctid")")
+    [[ -z "$still" || "$restarted" != true ]] && break
+  done
+  local still_csv; still_csv=$(printf '%s\n' "$still" | sed '/^$/d' | paste -sd, - | sed 's/,/, /g')
+  local down_csv;  down_csv=$(printf '%s\n' "$down" | sed '/^$/d' | paste -sd, - | sed 's/,/, /g')
+
+  [[ "$oom" == true ]] && what+=" (out of memory at the CT's limit)"
+  local outcome label
+  if [[ "$rolled" == true && "$ct_up" == true && -z "$still" ]]; then
+    prio=4 label="↺ ROLLED BACK"
+    outcome="rolled back to the pre-update snapshot, ${down_csv:-the CT} running again"
+  elif [[ "$rolled" == true && "$was_running" != true ]]; then
+    prio=5 label="✖ ROLLED BACK, LEFT STOPPED"
+    outcome="rolled back; the CT was already stopped when the update failed, so it was left stopped"
+  elif [[ "$rolled" == true ]]; then
+    prio=5 label="✖ ROLLED BACK, NOT RECOVERED"
+    outcome="rolled back, but $([[ "$ct_up" == true ]] && echo "still not running: ${still_csv}" || echo "the CT didn't start")"
+  elif [[ -n "$snap" ]]; then
+    prio=5 label="✖ ROLLBACK FAILED"
+    outcome="rollback failed, snapshot kept: ${snap}; $([[ "$ct_up" == true ]] && echo "CT running${still_csv:+, not running: ${still_csv}}" || echo "CT not running")"
+  else
+    prio=4 label="✖ NOT ROLLED BACK"
+    outcome="not rolled back (no snapshot)"
+    if [[ "$ct_up" != true ]]; then prio=5; outcome+=", CT not running"
+    elif [[ -n "$still" ]]; then prio=5; outcome+=", still not running: ${still_csv}"
+    fi
+  fi
+  (( prio > ct_fail_prio )) && ct_fail_prio=$prio
+  add_fail_note "${what}; ${outcome}; log: ${dir}"
+  printf '%s (%s): %s\n' "$ctid" "$ct_hostname" "$ct_fail_note" > "$dir/summary.txt"
+  # Amber when everything is back up, red when something may still be down.
+  local colour="$YELLOW"; [[ "$prio" -ge 5 ]] && colour="$RED"
+  echo -e "${C_RBK}${colour}${label}${NC} — ${outcome}"
+  echo -e "${C_IND}Evidence: ${dir}"
+}
+
+# Homebridge in CT $1 right now: 'active=<systemctl is-active>', then its log
+# from the LAST 'Started Homebridge v' line on, colour codes stripped. Keyed on
+# that line, never on a line count: the log may be truncated when it restarts.
+hb_state() {
+  pct exec "$1" -- sh -c '
+    echo "active=$(systemctl is-active homebridge 2>/dev/null)"
+    f=/var/lib/homebridge/homebridge.log
+    n=$(grep -n "Started Homebridge v" "$f" 2>/dev/null | tail -n1 | cut -d: -f1)
+    [ -n "$n" ] && tail -n +"$n" "$f" | sed "s/\x1b\[[0-9;]*m//g" | head -n 2000' </dev/null 2>/dev/null
+}
+
+# Why Homebridge isn't healthy after its update, from one hb_state reading ($1)
+# and the start line logged before the restart ($2); prints nothing when it is.
+# Healthy: the service is active, a NEW start line names the expected core
+# (hb_core), every plugin in hb_expect logged 'Loaded plugin: <name>@<ver>', no
+# plugin failed to load, and every child bridge that initialised has started.
+hb_problem() {
+  local st="$1" prev="$2" start e init ok
+  local active="${st%%$'\n'*}"
+  [[ "$active" == "active=active" ]] || { echo "homebridge.service is ${active#active=}"; return; }
+  start=$(grep -m1 'Started Homebridge v' <<< "$st")
+  [[ -n "$start" && "$start" != "$prev" ]] || { echo "no new start in its log"; return; }
+  if [[ "$start" != *"Started Homebridge v${hb_core} "* ]]; then
+    e="${start##*Started Homebridge v}"; echo "started ${e%% *}, expected ${hb_core}"; return
+  fi
+  e=$(grep -m1 -o 'ERROR LOADING PLUGIN [^:]*' <<< "$st")
+  [[ -z "$e" ]] || { echo "$e"; return; }
+  for e in "${hb_expect[@]}"; do
+    grep -qF "Loaded plugin: ${e%|*}@${e##*|}" <<< "$st" || { echo "${e%|*}@${e##*|} not loaded"; return; }
+  done
+  init=$(grep -c 'Initializing child bridge' <<< "$st")
+  ok=$(grep -c 'Child bridge started successfully' <<< "$st")
+  (( ok >= init )) || echo "child bridges started: ${ok} of ${init}"
 }
 
 # Add $1 to what act_ct reports for its CT's failure (its ct_fail_note), so
@@ -1449,7 +1589,7 @@ exit $rc')
   # =========================================================================
   # 3. DOCKER IMAGE UPDATES  (only the containers the check queued)
   # =========================================================================
-  local item cname cimage pulled=0 dk_snap="" dk_snap_tried=false
+  local item cname cimage pulled=0 dk_snap="" dk_snap_tried=false step_snap=""
   local -a dk_recreated=()
   for item in "${docker_todo[@]}"; do
     cname="${item%%|*}" cimage="${item#*|}"
@@ -1527,7 +1667,8 @@ exit $rc')
           recreated=true
           if [[ "$dk_snap_tried" != true ]]; then
             dk_snap_tried=true
-            docker_snapshot "$ctid"
+            rootfs_snapshot "$ctid" docker "container update"
+            dk_snap="$step_snap"
           fi
           echo -e "${C_DKR}$(ts) RECREATING ${svc} via ${cf}"
           pct exec "$ctid" -- sh -c 'docker compose -f "$1" up -d --no-deps "$2" 2>&1' \
@@ -1584,6 +1725,55 @@ exit $rc')
     echo -e "${C_DKR}PRUNING UNUSED IMAGES"
     timeout 30 pct exec "$ctid" -- docker image prune -f >/dev/null 2>&1 || \
       echo -e "${C_DKR}${YELLOW}⚠ PRUNE TIMED OUT OR FAILED${NC} (non-critical)"
+  fi
+
+  # =========================================================================
+  # 4. HOMEBRIDGE  (only what the check queued)
+  # =========================================================================
+  # One npm install of the queue in the storage dir, as its owner (the same
+  # command the Homebridge UI runs), then a restart and a check that every
+  # plugin and child bridge came back. Anything short of that rolls the root
+  # disk back to the snapshot taken first.
+  if [[ ${#hb_todo[@]} -gt 0 ]]; then
+    echo -e "${C_HB}$(ts) UPDATING HOMEBRIDGE — ${hb_todo[*]}"
+    rootfs_snapshot "$ctid" homebridge "Homebridge update"
+    local hb_snap="$step_snap" hb_t0 hb_before hb_prev hb_now="" hb_why="" hb_log hb_npm_exit i
+    hb_t0=$(date +%s)
+    hb_before=$(ct_running_services "$ctid")
+    hb_prev=$(hb_state "$ctid" | grep -m1 'Started Homebridge v')
+    hb_log=$(mktemp)
+    timeout 300 pct exec "$ctid" -- runuser -u "$hb_owner" -- env HOME="$hb_home" PATH=/opt/homebridge/bin:/usr/bin:/bin \
+      sh -c 'cd /var/lib/homebridge && npm install --omit=dev --save "$@"' _ "${hb_todo[@]}" \
+      </dev/null 2>&1 | tee "$hb_log" | sed -u "s/^/${ind}/"
+    hb_npm_exit=${PIPESTATUS[0]}
+    if [[ $hb_npm_exit -ne 0 ]]; then
+      hb_why="homebridge update failed (npm exit ${hb_npm_exit}$([[ $hb_npm_exit -eq 124 ]] && echo ", timed out"))"
+    elif ! pct exec "$ctid" -- systemctl restart homebridge </dev/null >/dev/null 2>&1; then
+      hb_why="homebridge didn't restart"
+    else
+      echo -e "${C_HB}$(ts) RESTARTED — waiting for Homebridge, its plugins and child bridges"
+      # Up to two minutes: plugins and child bridges log in over a few seconds.
+      for (( i = 0; i < 24; i++ )); do
+        (( i > 0 )) && sleep 5
+        hb_now=$(hb_state "$ctid")
+        hb_why=$(hb_problem "$hb_now" "$hb_prev")
+        [[ -z "$hb_why" ]] && break
+      done
+      [[ -n "$hb_why" ]] && hb_why="homebridge check failed after the update: ${hb_why}"
+    fi
+    if [[ -z "$hb_why" ]]; then
+      echo -e "${C_HB}${GREEN}✔ UPDATED${NC} — ${hb_todo[*]}"
+    else
+      echo -e "${C_HB}${RED}✖ FAULT — ${hb_why}${NC}"
+      ct_error=true
+      local hb_dir="${PVE_UPDATE_LOG_DIR}/${RUN_ID}-ct${ctid}-homebridge"
+      mkdir -p "$hb_dir" && chmod 700 "$hb_dir"
+      sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' "$hb_log" > "$hb_dir/npm.log" 2>/dev/null
+      [[ -z "$hb_now" ]] && hb_now=$(hb_state "$ctid")
+      printf '%s\n' "$hb_now" > "$hb_dir/homebridge-after.log"
+      ct_rollback "$hb_snap" "$hb_why" "$hb_dir" "$hb_before" "$hb_t0"
+    fi
+    rm -f "$hb_log"
   fi
 
   card_close $(( $(date +%s) - CT_START ))

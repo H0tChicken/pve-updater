@@ -49,24 +49,23 @@ run() {
   RC=$?
 }
 
-# Run the default apply in the background, wait until the fake community
-# script is running (cs_wait), send signal $1 to the script, then let the
-# community script finish. Output in $S/out, exit code in $RC. A script's
+# Run the default apply in the background, wait until the fake apt upgrade
+# is running (the scenario sets apt_wait), send signal $1 to the script, then
+# let the upgrade finish. Output in $S/out, exit code in $RC. A script's
 # background jobs start with SIGINT ignored, and an ignored signal can't be
 # trapped, so perl puts the default back before it runs pve-update.sh.
 run_signal() {
   local pid i
-  touch "$S/cs_wait"
   perl -e '$SIG{INT} = "DEFAULT"; exec @ARGV' \
     env -i HOME=/root PATH="$FAKES:/usr/bin:/bin" FAKE_STATE="$S" FAKE_CT="$CT" \
     PVE_UPDATE_CONFIG="$S/config" PVE_UPDATE_LOG_DIR="$S/logs" PVE_UPDATE_HOOK_DIR="$S/hooks" \
     bash "$SCRIPT" --apply -y --no-update-check "$CT" </dev/null > "$S/out" 2>&1 &
   pid=$!
   i=0
-  while [[ ! -e "$S/cs_started" ]] && (( i++ < 300 )); do /usr/bin/sleep 0.1; done
+  while [[ ! -e "$S/step_started" ]] && (( i++ < 300 )); do /usr/bin/sleep 0.1; done
   kill -s "$1" "$pid"
   /usr/bin/sleep 0.5      # the script is now waiting on its job
-  touch "$S/cs_go"
+  touch "$S/step_go"
   wait "$pid"; RC=$?
 }
 
@@ -102,6 +101,7 @@ end() {
 
 # --- 1. Success: snapshot taken, then removed; nothing pushed ----------------
 begin "success removes the pre-update snapshot and stays quiet"
+touch "$S/cs"
 hook "$CT" 0
 run
 check "exit 0"                      equals "$RC" 0
@@ -117,6 +117,7 @@ end
 
 # --- 2. Failure: evidence saved, rolled back, app live, P4 push --------------
 begin "failure rolls back to a live state, logs it and pushes P4"
+touch "$S/cs"
 echo fail > "$S/cs_mode"; touch "$S/oom"
 run
 L=$(logdir)
@@ -146,6 +147,7 @@ end
 
 # --- 3. Rollback itself fails: CT started anyway, snapshot kept, P5 ----------
 begin "failed rollback keeps the snapshot, starts the CT and pushes P5"
+touch "$S/cs"
 echo fail > "$S/cs_mode"; touch "$S/fail_rollback"
 run
 check "exit 1"                      equals "$RC" 1
@@ -158,6 +160,7 @@ end
 
 # --- 4. Rootfs not on ZFS: no snapshot possible, logged, P5 ------------------
 begin "non-ZFS rootfs: no snapshot, failure logged, P5"
+touch "$S/cs"
 rm -f "$S/zfs_ds"; echo "local-lvm:vm-$CT-disk-0" > "$S/rootfs"; echo "/dev/pve/vm-$CT-disk-0" > "$S/pvesm_path"
 echo fail > "$S/cs_mode"
 run
@@ -171,6 +174,7 @@ end
 
 # --- 5. No ntfy config: same recovery, no push -------------------------------
 begin "without ntfy config: still rolls back, sends nothing"
+touch "$S/cs"
 rm -f "$S/config"; echo fail > "$S/cs_mode"
 run
 check "exit 1"                      equals "$RC" 1
@@ -180,6 +184,7 @@ end
 
 # --- 6. Low-disk skip: not a failure, no rollback, no push ------------------
 begin "low-disk skip: no rollback, snapshot removed, no push"
+touch "$S/cs"
 echo lowdisk > "$S/cs_mode"
 run
 check "exit 0"                      equals "$RC" 0
@@ -192,6 +197,7 @@ end
 
 # --- 7. Config is parsed, never executed -------------------------------------
 begin "config file values are read as data, not run"
+touch "$S/cs"
 printf 'PVE_UPDATE_NTFY=$(touch %s/pwned)\nPVE_UPDATE_NTFY_TOKEN="tk_quoted"\n' "$S" > "$S/config"
 echo fail > "$S/cs_mode"
 run
@@ -210,7 +216,7 @@ end
 
 # --- 9. Nothing to apply: the check runs, the apply step never does ----------
 begin "nothing to apply: exits after the check without acting"
-touch "$S/no_cs"; hook "$CT" 0
+hook "$CT" 0
 run
 check "exit 0"                      equals "$RC" 0
 check "says so"                     has "$S/out" "NOTHING TO APPLY"
@@ -222,6 +228,7 @@ end
 
 # --- 10. A CT the check found nothing in is left alone by the apply ----------
 begin "an idle CT is checked but never touched by the apply step"
+touch "$S/cs"
 FAKE_CT2=9105; hook "$CT" 0; hook 9105 0
 run --apply -y --no-update-check "$CT" 9105
 check "exit 0"                      equals "$RC" 0
@@ -236,6 +243,7 @@ end
 
 # --- 11. Hook defers the CT after the check ----------------------------------
 begin "hook deferral: checked first, then deferred untouched, no push"
+touch "$S/cs"
 hook "$CT" 1
 run
 check "exit 0"                      equals "$RC" 0
@@ -281,6 +289,7 @@ end
 
 # --- 14. CT stopped while its script ran: rolled back, not started ----------
 begin "CT stopped during a failing script is rolled back but left stopped"
+touch "$S/cs"
 echo failstop > "$S/cs_mode"
 run
 check "exit 1"                      equals "$RC" 1
@@ -293,6 +302,7 @@ end
 
 # --- 15. Guard-held script: apt still applies, nothing else ------------------
 begin "guard-held community script: apt applies, no snapshot, no script, no push"
+touch "$S/cs"
 echo sonarr > "$S/cs_slug"; touch "$S/apt_pending"
 echo "sonarr|5.0.1.100|develop|builtin|True|4.0.15.2941|5.0.1.100||" > "$S/arr"
 run
@@ -317,6 +327,7 @@ end
 
 # --- 17. The CT won't stop: no rollback, no start, snapshot kept, P5 ---------
 begin "CT that won't stop: no rollback, snapshot kept, P5"
+touch "$S/cs"
 echo fail > "$S/cs_mode"; touch "$S/fail_stop"
 run
 check "exit 1"                      equals "$RC" 1
@@ -329,6 +340,7 @@ end
 
 # --- 18. Rolled back, but the CT won't start: P5, snapshot gone -------------
 begin "rolled back but the CT stays down: P5, snapshot destroyed"
+touch "$S/cs"
 echo fail > "$S/cs_mode"; touch "$S/fail_start"
 run
 check "exit 1"                      equals "$RC" 1
@@ -338,25 +350,24 @@ check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
 check "push says it didn't start"   has "$S/curl.body" "didn't start"
 end
 
-# --- 19. Ctrl-C while a script fails and can't roll back --------------------
-begin "Ctrl-C mid-apply: waits for the job, reports INTERRUPTED, pushes P5, exits 130"
-echo fail > "$S/cs_mode"; touch "$S/fail_rollback"
+# --- 19. Ctrl-C while an apt upgrade fails ----------------------------------
+begin "Ctrl-C mid-apply: waits for the job, reports INTERRUPTED, pushes P4, exits 130"
+touch "$S/apt_pending" "$S/apt_fail" "$S/apt_wait"
 run_signal INT
 check "exit 130"                    equals "$RC" 130
 check "said it was waiting"         has "$S/out" "HOLDING — WAITING FOR 1 CT"
-check "the job finished"            has "$S/out" "ROLLBACK FAILED"
+check "the job finished"            has "$S/out" "FAULT — apt upgrade failed \(exit 3\)"
 check "board marked interrupted"    has "$S/out" "STATUS BOARD // AFTER ACTION — INTERRUPTED"
-check "failure on the board"        has "$S/out" "✖ $CT \(profilarr\): community script failed"
-check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
-check "push says snapshot kept"     has "$S/curl.body" "snapshot kept"
+check "failure on the board"        has "$S/out" "✖ $CT \(profilarr\): apt upgrade failed \(exit 3\)"
+check "push is P4"                  has "$S/curl.args" "^Priority: 4$"
 end
 
-# --- 20. kill while a script succeeds: report, no push ------------------------
+# --- 20. kill while an apt upgrade succeeds: report, no push ------------------
 begin "kill mid-apply on a good update: reports INTERRUPTED, no push, exits 143"
+touch "$S/apt_pending" "$S/apt_wait"
 run_signal TERM
 check "exit 143"                    equals "$RC" 143
-check "the job finished"            has "$S/out" "COMPLETE — community script update"
-check "snapshot removed"            empty "$S/snapshots"
+check "the job finished"            has "$S/out" "APPLIED — apt upgrades"
 check "board marked interrupted"    has "$S/out" "STATUS BOARD // AFTER ACTION — INTERRUPTED"
 check "no push"                     missing "$S/curl.args"
 end
@@ -399,7 +410,7 @@ end
 
 # --- 24. Docker image update: snapshot first, kept after success, quiet ------
 begin "docker update: root-disk snapshot before the recreate, kept, no push"
-touch "$S/docker" "$S/no_cs"
+touch "$S/docker"
 run
 check "exit 0"                      equals "$RC" 0
 check "container recreated"         exists "$S/recreated"
@@ -414,7 +425,7 @@ end
 
 # --- 25. The previous container-update snapshot is replaced, others kept ----
 begin "docker update: older -docker snapshot destroyed, unrelated ones kept"
-touch "$S/docker" "$S/no_cs"
+touch "$S/docker"
 printf '%s\n' "VM-Pool/subvol-$CT-disk-0@pve-update-20261101-010101-docker" "VM-Pool/subvol-$CT-disk-0@manual-keep" > "$S/snapshots"
 run
 check "exit 0"                      equals "$RC" 0
@@ -426,7 +437,7 @@ end
 
 # --- 26. Container not running after the recreate: FAULT, P5, rollback text --
 begin "container restarting after its update: FAULT, P5 push with the rollback"
-touch "$S/docker" "$S/no_cs"; echo restarting > "$S/docker_state"
+touch "$S/docker"; echo restarting > "$S/docker_state"
 run
 check "exit 1"                      equals "$RC" 1
 check "card says so"                has "$S/out" "FAULT — web is restarting after the recreate"
@@ -439,7 +450,7 @@ end
 
 # --- 27. Nothing newer in the registry: no pull, no snapshot -----------------
 begin "docker up to date: no snapshot, nothing recreated"
-touch "$S/docker" "$S/no_cs" "$S/docker_current"
+touch "$S/docker" "$S/docker_current"
 run
 check "exit 0"                      equals "$RC" 0
 check "no snapshot"                 hasnt "$S/calls.log" "^zfs snapshot"
@@ -448,7 +459,7 @@ end
 
 # --- 28. Root disk not on ZFS: says so, still updates -----------------------
 begin "docker update on a non-ZFS root disk: NO SNAPSHOT, recreated anyway"
-touch "$S/docker" "$S/no_cs"; rm -f "$S/zfs_ds"
+touch "$S/docker"; rm -f "$S/zfs_ds"
 run
 check "exit 0"                      equals "$RC" 0
 check "says no snapshot"            has "$S/out" "NO SNAPSHOT — root disk is not on ZFS"

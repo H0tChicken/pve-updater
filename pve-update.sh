@@ -41,13 +41,11 @@
 #   1. OS-level: apt/apk update && check/apply upgrades (Debian + Alpine)
 #   2. *arr apps (Sonarr, Radarr, Prowlarr, ...): report the running version
 #      against the newest one the app's own updater offers. Report only.
-#   3. Community scripts: detect /usr/bin/update and run it (--apply), unless
-#      the app already runs a newer major than the script last installed. A
-#      failed run is rolled back to a ZFS snapshot of the CT's root disk taken
-#      just before it, and its evidence kept in /var/log/pve-update/.
-#   4. Docker: detect running containers, pull new images, and recreate only
+#   3. Docker: detect running containers, pull new images, and recreate only
 #      the containers still running an older image (--apply). Locally built
 #      images and failed pulls are reported, never recreated.
+#   A community script (/usr/bin/update) is never run: the CT card and the board
+#   flag it, so an app installed that way is updated by hand.
 #
 # The Proxmox host is included by default. Use 'host'/'pve' as a target,
 # --host-only, or --no-host to control this. The host uses dist-upgrade
@@ -115,7 +113,6 @@ C_CS="${BAR} ${CYAN}CS${NC}   "
 C_DKR="${BAR} ${CYAN}DKR${NC}  "
 C_HOOK="${BAR} ${CYAN}HOOK${NC} "
 C_SNAP="${BAR} ${CYAN}SNAP${NC} "
-C_RBK="${BAR} ${CYAN}RBK${NC}  "
 C_SYS="${BAR} ${CYAN}SYS${NC}  "
 C_IND="${BAR}      "
 
@@ -498,7 +495,6 @@ unset _rows _r _box_w
 # Filled from the per-CT results by tally_results, once after the check and
 # again after the apply.
 TOTAL_PKG=0
-TOTAL_COMMUNITY=0
 # Two different outcomes, two different counters: images we pulled (or would
 # pull), vs images stuck on a pinned tag that only a compose-file edit can move.
 TOTAL_DOCKER_UPDATED=0
@@ -603,15 +599,6 @@ max_version() {
   printf '%s\n' ${1//,/ } | sort -V | tail -n1
 }
 
-# True when version $1 is a newer MAJOR than version $2 (either may start with
-# 'v'). False whenever either side isn't a plain number, so a missing marker or
-# an app that didn't answer can never trip it.
-major_ahead() {
-  local a="${1#v}" b="${2#v}"
-  a="${a%%.*}"; b="${b%%.*}"
-  [[ "$a" =~ ^[0-9]+$ && "$b" =~ ^[0-9]+$ ]] && (( 10#$a > 10#$b ))
-}
-
 # The ZFS dataset that holds CT $1's root disk, or nothing (return 1) when it
 # isn't a ZFS subvol. Root disk only: mount points (data volumes, bind mounts)
 # are never snapshotted or rolled back.
@@ -651,117 +638,6 @@ docker_snapshot() {
     [[ -z "$old" || "$old" == "$dk_snap" ]] && continue
     zfs destroy "$old" 2>/dev/null && echo -e "${C_SNAP}REMOVED ${old} (previous container-update snapshot)"
   done < <(zfs list -H -t snapshot -o name -d 1 "$ds" 2>/dev/null | grep -E '@pve-update-[0-9]{8}-[0-9]{6}-docker$')
-}
-
-# Services running in CT $1, one per line (nothing on a CT without systemd).
-ct_running_services() {
-  pct exec "$1" -- sh -c 'systemctl list-units --type=service --state=running --no-legend --plain 2>/dev/null | awk "{print \$1}"' \
-    </dev/null 2>/dev/null
-}
-
-# Lines of $1 that aren't in $2 (both newline-separated lists).
-list_minus() {
-  comm -23 <(printf '%s\n' "$1" | sed '/^$/d' | sort -u) <(printf '%s\n' "$2" | sed '/^$/d' | sort -u)
-}
-
-# After a community script failed in a CT: keep the evidence, roll the rootfs
-# back to the pre-update snapshot, start the CT, and check that what the script
-# stopped is running again. Called from act_ct, whose locals it reads (ctid,
-# ct_hostname, cs_slug, cs_snap, cs_before, cs_t0, _clog, community_exit) and
-# sets (ct_fail_note, ct_fail_prio). Prints into act_ct's card.
-#
-# The evidence goes first because the rollback wipes it from inside the CT.
-# A rollback restarts the whole CT and loses what it wrote since the snapshot:
-# a few minutes, during which the script had stopped the app anyway.
-cs_recover() {
-  local dir="${PVE_UPDATE_LOG_DIR}/${RUN_ID}-ct${ctid}-${cs_slug:-unknown}"
-  mkdir -p "$dir" && chmod 700 "$dir"
-  local after down mins oom=false
-  after=$(ct_running_services "$ctid")
-  down=$(list_minus "$cs_before" "$after")
-  mins=$(( ( $(date +%s) - cs_t0 ) / 60 + 2 ))
-
-  sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' "$_clog" > "$dir/community-script.log" 2>/dev/null
-  # Community scripts log to /tmp/create-lxc-*.log, with a .errinfo on failure.
-  pct exec "$ctid" -- sh -c "for f in \$(find /tmp -maxdepth 1 -name 'create-lxc-*' -mmin -$mins 2>/dev/null); do echo \"==> \$f <==\"; tail -n 300 \"\$f\"; done" \
-    </dev/null > "$dir/ct-tmp-logs.txt" 2>&1
-  pct exec "$ctid" -- sh -c "command -v journalctl >/dev/null && journalctl --no-pager -q -S @$cs_t0 | tail -n 1000" \
-    </dev/null > "$dir/ct-journal.txt" 2>&1
-  # A cgroup OOM kill names the CT on the line before the kill itself.
-  journalctl -k --no-pager -q -S "@$cs_t0" 2>/dev/null | grep -A1 -E "oom_memcg=/lxc/${ctid}([,/]|$)" > "$dir/kernel.txt"
-  [[ -s "$dir/kernel.txt" ]] && oom=true
-  {
-    echo "running before the update:";  printf '%s\n' "$cs_before" | sed '/^$/d; s/^/  /'
-    echo "running after it failed:";     printf '%s\n' "$after" | sed '/^$/d; s/^/  /'
-    echo "stopped by the update:";       printf '%s\n' "$down" | sed '/^$/d; s/^/  /'
-  } > "$dir/services.txt"
-
-  local rolled=false restarted=false was_running=false
-  # Only a CT this stops itself gets started again: one someone else stopped
-  # while the script ran stays stopped.
-  [[ "$(pct status "$ctid" 2>/dev/null | awk '{print $2}')" == "running" ]] && was_running=true
-  if [[ -n "$cs_snap" ]]; then
-    echo -e "${C_RBK}$(ts) STOPPING CT ${ctid}, ROLLING BACK TO ${cs_snap}"
-    pct shutdown "$ctid" --timeout 60 --forceStop 1 >/dev/null 2>&1 || pct stop "$ctid" >/dev/null 2>&1
-    if [[ "$(pct status "$ctid" 2>/dev/null | awk '{print $2}')" == "stopped" ]]; then
-      # -r: a scheduled snapshot (sanoid) taken while the script ran is newer
-      # than ours, and plain rollback refuses to go past it. -r destroys
-      # those, which is right: they hold the half-updated state.
-      zfs rollback -r "$cs_snap" 2>>"$dir/rollback.err" && rolled=true
-      # Back up either way: an old rootfs is better than a CT left stopped.
-      if [[ "$was_running" == true ]]; then
-        pct start "$ctid" >>"$dir/rollback.err" 2>&1 && restarted=true
-      fi
-      [[ "$rolled" == true ]] && zfs destroy "$cs_snap" 2>>"$dir/rollback.err"
-    fi
-  fi
-
-  # Wait up to a minute for what the script stopped to come back. Without a
-  # rollback nothing was restarted, so there's nothing to wait for.
-  local ct_up=false still="$down" i
-  for (( i = 0; i < 12; i++ )); do
-    (( i > 0 )) && sleep 5
-    if [[ "$(pct status "$ctid" 2>/dev/null | awk '{print $2}')" != "running" ]]; then
-      [[ "$restarted" == true ]] && continue   # still booting
-      break
-    fi
-    ct_up=true
-    still=$(list_minus "$down" "$(ct_running_services "$ctid")")
-    [[ -z "$still" || "$restarted" != true ]] && break
-  done
-  local still_csv; still_csv=$(printf '%s\n' "$still" | sed '/^$/d' | paste -sd, - | sed 's/,/, /g')
-  local down_csv;  down_csv=$(printf '%s\n' "$down" | sed '/^$/d' | paste -sd, - | sed 's/,/, /g')
-
-  local what="community script failed (exit ${community_exit}"
-  [[ "$oom" == true ]] && what+=", out of memory at the CT's limit"
-  [[ "$community_exit" -eq 124 ]] && what+=", timed out"
-  what+=")"
-  local outcome label
-  if [[ "$rolled" == true && "$ct_up" == true && -z "$still" ]]; then
-    ct_fail_prio=4 label="↺ ROLLED BACK"
-    outcome="rolled back to the pre-update snapshot, ${down_csv:-the CT} running again"
-  elif [[ "$rolled" == true && "$was_running" != true ]]; then
-    ct_fail_prio=5 label="✖ ROLLED BACK, LEFT STOPPED"
-    outcome="rolled back; the CT was already stopped when the script failed, so it was left stopped"
-  elif [[ "$rolled" == true ]]; then
-    ct_fail_prio=5 label="✖ ROLLED BACK, NOT RECOVERED"
-    outcome="rolled back, but $([[ "$ct_up" == true ]] && echo "still not running: ${still_csv}" || echo "the CT didn't start")"
-  elif [[ -n "$cs_snap" ]]; then
-    ct_fail_prio=5 label="✖ ROLLBACK FAILED"
-    outcome="rollback failed, snapshot kept: ${cs_snap}; $([[ "$ct_up" == true ]] && echo "CT running${still_csv:+, not running: ${still_csv}}" || echo "CT not running")"
-  else
-    ct_fail_prio=4 label="✖ NOT ROLLED BACK"
-    outcome="not rolled back (no snapshot)"
-    if [[ "$ct_up" != true ]]; then ct_fail_prio=5; outcome+=", CT not running"
-    elif [[ -n "$still" ]]; then ct_fail_prio=5; outcome+=", still not running: ${still_csv}"
-    fi
-  fi
-  add_fail_note "${what}; ${outcome}; log: ${dir}"
-  printf '%s (%s): %s\n' "$ctid" "$ct_hostname" "$ct_fail_note" > "$dir/summary.txt"
-  # Amber when everything is back up, red when something may still be down.
-  local colour="$YELLOW"; [[ "$ct_fail_prio" -ge 5 ]] && colour="$RED"
-  echo -e "${C_RBK}${colour}${label}${NC} — ${outcome}"
-  echo -e "${C_IND}Evidence: ${dir}"
 }
 
 # Add $1 to what act_ct reports for its CT's failure (its ct_fail_note), so
@@ -909,25 +785,16 @@ check_host_reboot() {
 # *ARR APP VERSIONS  (Sonarr, Radarr, Prowlarr, Lidarr, Readarr, Whisparr)
 # =============================================================================
 # Runs inside a CT (POSIX sh). For each *arr app laid out the standard way
-# (/var/lib/<app>/config.xml, as both the community scripts and the Servarr
-# install guide do it), asks the app's own API what it is running and which
+# (/var/lib/<app>/config.xml, as the Servarr install guide does it), asks the app's own API what it is running and which
 # versions its updater offers. One line per app, then '#done' so the caller
 # can tell "no *arr apps here" from "the check never ran":
-#   app|running|branch|update mechanism|UpdateAutomatically|/root/.<app>|offered,...|started|note
+#   app|running|branch|update mechanism|UpdateAutomatically|offered,...|note
 # The API key is read and used only in here: curl gets it on stdin (-K -), so
 # it never shows up in argv, and it is never printed. An empty 'running' means
 # /system/status didn't answer (note says why when it's known: no curl in the
 # CT). An empty 'offered' means /update didn't; that one asks servarr.com, so
 # it fails on its own (DNS hiccups) more often.
-# 'started' is the version of the app's most recent start, from its own log,
-# read only when a community script installed it (the marker exists): it lets
-# the major-version guard work while the app is down or its API won't answer.
-# The most recent start rather than the highest ever, so a deliberate rollback
-# isn't held against the app until its logs rotate out.
-# ARR_ONLY="app ..." in the environment limits a re-check to those apps and
-# skips the log read and the servarr.com call (the caller still has the list).
 # Sonarr, Radarr and Whisparr serve /api/v3; Prowlarr, Lidarr and Readarr /api/v1.
-ARR_NAMES="sonarr radarr whisparr prowlarr lidarr readarr"
 ARR_PROBE='
 x() { sed -n "s:.*<$1>\([^<]*\)</$1>.*:\1:p" "$cfg" | head -n1; }
 api() { printf "header = \"X-Api-Key: %s\"\n" "$key" | curl -fsS --max-time "$2" -K - "$url/$1" 2>/dev/null; }
@@ -935,13 +802,8 @@ f() { printf "%s" "$st" | grep -oE "\"$1\": *\"[^\"]*\"" | head -n1 | sed "s/.*:
 for spec in sonarr:v3 radarr:v3 whisparr:v3 prowlarr:v1 lidarr:v1 readarr:v1; do
   app=${spec%%:*}; cfg=/var/lib/$app/config.xml
   [ -f "$cfg" ] || continue
-  case " ${ARR_ONLY:-$app} " in *" $app "*) ;; *) continue ;; esac
-  marker=$(head -n1 "/root/.$app" 2>/dev/null | tr -d " \r|") started=""
-  [ -n "$marker" ] && [ -z "${ARR_ONLY:-}" ] && started=$(grep -hE "Starting [A-Za-z]+ - .* - Version [0-9.]+" \
-    "/var/lib/$app/logs/$app.txt" /var/lib/$app/logs/$app.[0-9]*.txt 2>/dev/null |
-    sort | tail -n1 | sed "s/.* Version //")
   if ! command -v curl >/dev/null 2>&1; then
-    printf "%s|||||%s||%s|no curl\n" "$app" "$marker" "$started"; continue
+    printf "%s||||||no curl\n" "$app"; continue
   fi
   port=$(x Port); base=$(x UrlBase); bind=$(x BindAddress); key=$(x ApiKey)
   base=${base%/}; case "$base" in ""|/*) ;; *) base="/$base" ;; esac
@@ -949,9 +811,9 @@ for spec in sonarr:v3 radarr:v3 whisparr:v3 prowlarr:v1 lidarr:v1 readarr:v1; do
   url="http://$bind:${port:-0}$base/api/${spec#*:}"
   st=$(api system/status 10)
   running=$(f version) offered=""
-  [ -n "$running" ] && [ -z "${ARR_ONLY:-}" ] && offered=$(api update 20 | grep -oE "\"version\": *\"[0-9.]+\"" | grep -oE "[0-9][0-9.]*" | tr "\n" ",")
-  printf "%s|%s|%s|%s|%s|%s|%s|%s|\n" "$app" "$running" "$(f branch)" "$(f packageUpdateMechanism)" \
-    "$(x UpdateAutomatically)" "$marker" "${offered%,}" "$started"
+  [ -n "$running" ] && offered=$(api update 20 | grep -oE "\"version\": *\"[0-9.]+\"" | grep -oE "[0-9][0-9.]*" | tr "\n" ",")
+  printf "%s|%s|%s|%s|%s|%s|\n" "$app" "$running" "$(f branch)" "$(f packageUpdateMechanism)" \
+    "$(x UpdateAutomatically)" "${offered%,}"
 done
 echo "#done"
 '
@@ -969,7 +831,7 @@ emit_result() {
   [[ -n "$ct_no_path" ]] && no_path="$ctid ($ct_hostname): ${ct_no_path%, }"
   # scan_ct has no ct_conf_kept: only act_ct sets one.
   [[ -n "${ct_conf_kept:-}" ]] && kept="$ctid ($ct_hostname): ${ct_conf_kept}"
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$ct_pkg" "$ct_community" \
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$ct_pkg" \
     "$ct_docker_updated" "$ct_docker_pinned" "$ct_docker_unknown" \
     "$ct_app_found" "$ct_app_behind" "$ct_app_unknown" "$failed" "$skipped" "$no_path" \
     "$ct_todo" "$prio" "$kept" >> "$results_file"
@@ -977,13 +839,12 @@ emit_result() {
 
 # What act_ct needs from scan_ct, written as 'declare' lines that act_ct sources
 # back into its own locals. declare -p quotes every value itself, so whatever
-# came out of the CT (/usr/bin/update, image names) comes back as data, never
+# came out of the CT (image names, app names) comes back as data, never
 # as code.
 save_state() {
-  declare -p ct_hostname pkg_manager extra_env ct_pkg ct_community ct_docker_pinned \
+  declare -p ct_hostname pkg_manager extra_env ct_pkg ct_docker_pinned \
     ct_docker_unknown docker_local ct_app_found ct_app_behind ct_app_unknown ct_no_path ct_skipped \
-    ct_todo has_update update_cmd cs_slug cs_ds guard_reason arr_apps arr_offered \
-    arr_behind arr_by_cs compose_files docker_todo > "$state_file"
+    ct_todo compose_files docker_todo > "$state_file"
 }
 
 # =============================================================================
@@ -997,21 +858,18 @@ scan_ct() {
   local results_file="$2"
   local state_file="$3"
   local CT_START; CT_START=$(date +%s)
-  local ct_pkg=0 ct_community=0 ct_docker_updated=0 ct_docker_pinned=0 ct_docker_unknown=0
+  local ct_pkg=0 ct_docker_updated=0 ct_docker_pinned=0 ct_docker_unknown=0
   local ct_app_found=0 ct_app_behind=0 ct_app_unknown=0
   local ct_no_path=""   # *arr apps nothing updates without a manual click
-  local ct_skipped=""   # reason, when a community script declined a precondition
+  local ct_skipped=""   # what needs the operator: a community script found, a hold
   local ct_error=false
   local ct_hostname=""
   local ct_todo=0       # 1 when the apply has something to do here
   # Set by the steps below and handed to act_ct. Declared up front so an
   # --apt-only run, which stops after step 1, still saves all of them.
-  local has_update=no update_cmd="" cs_slug="" guard_reason="" compose_files=""
-  local cs_ds=""            # ZFS dataset of the root disk, for the apply's snapshot
+  local compose_files=""
   local docker_local=0      # locally built images: nothing to pull, never checked
   local -a docker_todo=()   # name|image of each container the apply pulls for
-  local -A arr_offered=() arr_behind=() arr_by_cs=()
-  local -a arr_apps=()
 
   # Verify the CT is running
   local status; status=$(pct status "$ctid" 2>/dev/null | awk '{print $2}')
@@ -1099,68 +957,19 @@ scan_ct() {
     return
   fi
 
-  # Read the community-script entrypoint up front: the app report below needs
-  # to know which app it updates, not just that one exists. It names its
-  # script as SCRIPT_SLUG (current format) or as .../ct/<slug>.sh (older).
-  local has_update=no update_cmd="" cs_slug=""
-  if update_cmd=$(pct exec "$ctid" -- cat /usr/bin/update 2>/dev/null); then
-    has_update=yes
-    cs_slug=$(printf '%s\n' "$update_cmd" | sed -n 's/^export SCRIPT_SLUG="\([A-Za-z0-9._-]*\)".*/\1/p' | head -n1)
-    [[ -z "$cs_slug" ]] && cs_slug=$(printf '%s\n' "$update_cmd" | grep -oE '/ct/[A-Za-z0-9._-]+\.sh' | head -n1 | sed 's#.*/##; s/\.sh$//')
-    # Renamed scripts keep their old slug in the CT: alpine-<app>, <app>-v4.
-    cs_slug="${cs_slug,,}"; cs_slug="${cs_slug#alpine-}"
-    [[ "$cs_slug" =~ ^(.+)-v[0-9]+$ ]] && cs_slug="${BASH_REMATCH[1]}"
-  fi
-
   # =========================================================================
   # 2. *ARR APP VERSIONS  (report only — never updates anything itself)
   # =========================================================================
-  # A self-updating app (or one moved by hand to a release the community
-  # script doesn't track) would otherwise never show up here at all: only apt
-  # and the community script's "found" line ever mention it (issue #4).
-  #
-  # The major-version guard for step 3 is decided here too, once per app, so
-  # the report and the guard can't disagree. A community script deploys the
-  # release IT tracks (Sonarr's is pinned to v4, and even an unpinned one
-  # installs the latest stable, older than a pre-release major), and
-  # /root/.<app> records what it last installed. If a newer major has run
-  # since (moved by hand or by the app's own updater), the script would lay
-  # the older major over a database already migrated forward, which can't be
-  # undone. It fails closed when the version that ran can't be read: an
-  # irreversible downgrade costs more than one deferred update. Without a
-  # marker there is nothing to compare against, and holding the script back
-  # would never clear (it is what writes the marker, and the Readarr and
-  # Whisparr scripts never write one), so that only gets a warning.
-  local -A arr_marker=() arr_offered=() arr_behind=() arr_by_cs=() arr_hold=() arr_hold_major=()
-  local -a arr_apps=()
-  local arr_info arr_probe_ok=false
-  arr_info=$(pct exec "$ctid" -- sh -c "$ARR_PROBE" </dev/null 2>/dev/null)
-  [[ "$arr_info" == *"#done"* ]] && arr_probe_ok=true
-  arr_info=$(printf '%s\n' "$arr_info" | grep -v '^#')
+  # A self-updating app (or one moved by hand to a release nothing here
+  # tracks) would otherwise never show up at all: only apt ever mentions it
+  # (issue #4).
+  local arr_info a_app a_run a_branch a_mech a_auto a_offered a_note
+  arr_info=$(pct exec "$ctid" -- sh -c "$ARR_PROBE" </dev/null 2>/dev/null | grep -v '^#')
   if [[ -n "$arr_info" ]]; then
     echo -e "${C_ARR}$(ts) CHECKING *ARR APP VERSIONS"
-    while IFS='|' read -r a_app a_run a_branch a_mech a_auto a_marker a_offered a_started a_note; do
+    while IFS='|' read -r a_app a_run a_branch a_mech a_auto a_offered a_note; do
       [[ -z "$a_app" ]] && continue
       ct_app_found=$((ct_app_found + 1))
-      arr_apps+=("$a_app")
-      arr_marker[$a_app]="$a_marker"
-      arr_offered[$a_app]="$a_offered"
-
-      # Which apps the community script updates: the one it names, or, when
-      # its entrypoint can't be read, every app it left a marker for.
-      if [[ "$has_update" == "yes" ]] && { [[ "$cs_slug" == "$a_app" ]] || [[ -z "$cs_slug" && -n "$a_marker" ]]; }; then
-        arr_by_cs[$a_app]=1
-        local g_ver; g_ver=$(max_version "$a_run,$a_started")
-        if [[ -z "$a_marker" ]]; then
-          :   # nothing to compare: warned about in step 3
-        elif [[ -z "$g_ver" ]]; then
-          arr_hold[$a_app]="couldn't tell which ${a_app} version last ran (API down, no start in its log)"
-        elif major_ahead "$g_ver" "$a_marker"; then
-          arr_hold_major[$a_app]=1
-          arr_hold[$a_app]="${a_app} has run ${g_ver}, a newer major than the community script's ${a_marker}"
-        fi
-      fi
-
       if [[ "$a_note" == "no curl" ]]; then
         ct_app_unknown=$((ct_app_unknown + 1))
         echo -e "${C_ARR}${WHITE}${a_app}${NC}   ${YELLOW}⚠ NOT CHECKED${NC} — curl isn't installed in this CT"
@@ -1180,7 +989,6 @@ scan_ct() {
           echo -e "${C_ARR}${a_label}   ${GREEN}✔ NEWEST BUILD${NC}"
         else
           ct_app_behind=$((ct_app_behind + 1))
-          arr_behind[$a_app]=1
           echo -e "${C_ARR}${a_label} ${CYAN}━▶${NC} ${GREEN}${a_newest}${NC}   ${YELLOW}▲ BEHIND${NC}"
         fi
       fi
@@ -1190,10 +998,6 @@ scan_ct() {
       if [[ "${a_mech,,}" == "builtin" || -z "$a_mech" ]]; then
         if [[ "${a_auto,,}" == "true" ]]; then
           echo -e "${C_IND}→ updates itself (built-in updater, automatic)"
-        elif [[ -n "${arr_hold[$a_app]:-}" ]]; then
-          echo -e "${C_IND}${RED}→ Nothing updates it — the community script is held back (below)${NC}"
-        elif [[ -n "${arr_by_cs[$a_app]:-}" ]]; then
-          echo -e "${C_IND}→ updated by the community script (--apply)"
         else
           ct_no_path+="${a_app}, "
           echo -e "${C_IND}${YELLOW}→ No automatic update path — turn on automatic updates in the app${NC}"
@@ -1206,62 +1010,22 @@ scan_ct() {
   fi
 
   # =========================================================================
-  # 3. COMMUNITY SCRIPT UPDATE
+  # COMMUNITY SCRIPT  (never run: flagged so it isn't forgotten)
   # =========================================================================
-  if [[ "$has_update" == "yes" ]]; then
-    ct_community=$((ct_community + 1))
-    echo -e "${C_CS}$(ts) UPDATE MECHANISM FOUND"
-
-    # Apply the guard decided in step 2. Skipped as "needs action", like the
-    # low-disk and OS refusals. Decided here in the check, and act_ct only runs
-    # a script this left unguarded, so what the check reports is what happens.
-    local guard_reason="" g_app=""
-    if [[ "$arr_probe_ok" != true && -n "$cs_slug" && " $ARR_NAMES " == *" $cs_slug "* ]]; then
-      # The script is for an *arr app, but the check above never ran (pct
-      # exec failed), so nothing was compared. Fail closed.
-      g_app="$cs_slug"
-      guard_reason="couldn't check ${cs_slug} in this CT (the app check didn't run)"
-    else
-      if [[ -z "$cs_slug" && ${#arr_by_cs[@]} -gt 0 ]]; then
-        echo -e "${C_CS}${YELLOW}⚠ TARGET UNKNOWN${NC} — couldn't tell which app /usr/bin/update is for; guarding ${!arr_by_cs[*]}"
-      fi
-      for g_app in "${arr_apps[@]}"; do
-        guard_reason="${arr_hold[$g_app]:-}"
-        [[ -n "$guard_reason" ]] && break
-      done
-      if [[ -z "$guard_reason" ]]; then
-        for g_app in "${arr_apps[@]}"; do
-          [[ -n "${arr_by_cs[$g_app]:-}" && -z "${arr_marker[$g_app]}" ]] || continue
-          echo -e "${C_CS}${YELLOW}⚠ GUARD NOT APPLIED${NC} — ${g_app}: no /root/.${g_app} to compare against"
-        done
-      fi
-    fi
-
-    if [[ -n "$guard_reason" ]]; then
-      ct_skipped="$guard_reason"
-      local g_verb="skipped"; [[ "$MODE" != "apply" ]] && g_verb="would be skipped"
-      echo -e "${C_CS}${RED}✖ WITHHELD${NC} — community script ${g_verb}: ${guard_reason}."
-      if [[ -n "${arr_hold_major[$g_app]:-}" ]]; then
-        echo -e "${C_IND}Running it could put the older major over a database that has already been"
-        echo -e "${C_IND}migrated forward. Update ${g_app} with its own updater, and remove"
-        echo -e "${C_IND}/usr/bin/update in CT ${ctid} if the script no longer applies."
-      elif [[ "$arr_probe_ok" != true ]]; then
-        echo -e "${C_IND}Re-run; if it keeps happening, check that 'pct exec ${ctid} -- sh' works."
-      else
-        echo -e "${C_IND}Without it a newer major can't be ruled out. Start ${g_app} and re-run."
-      fi
-    elif [[ "$MODE" == "apply" ]]; then
-      echo -e "${C_CS}${YELLOW}▲ PENDING${NC} — community-script update runs in the apply step"
-      # Where the apply's pre-update snapshot goes (read-only lookup; empty
-      # when the root disk isn't a ZFS subvol, which the apply reports).
-      cs_ds=$(ct_rootfs_dataset "$ctid") || cs_ds=""
-    else
-      echo -e "${C_CS}${YELLOW}▲ PENDING${NC} — run with --apply to execute community-script update"
-    fi
+  # Its entrypoint names the app as SCRIPT_SLUG (current format) or as
+  # .../ct/<slug>.sh (older); renamed scripts keep alpine-<app> / <app>-vN.
+  local update_cmd cs_slug=""
+  if update_cmd=$(pct exec "$ctid" -- cat /usr/bin/update 2>/dev/null); then
+    cs_slug=$(printf '%s\n' "$update_cmd" | sed -n 's/^export SCRIPT_SLUG="\([A-Za-z0-9._-]*\)".*/\1/p' | head -n1)
+    [[ -z "$cs_slug" ]] && cs_slug=$(printf '%s\n' "$update_cmd" | grep -oE '/ct/[A-Za-z0-9._-]+\.sh' | head -n1 | sed 's#.*/##; s/\.sh$//')
+    cs_slug="${cs_slug,,}"; cs_slug="${cs_slug#alpine-}"
+    [[ "$cs_slug" =~ ^(.+)-v[0-9]+$ ]] && cs_slug="${BASH_REMATCH[1]}"
+    echo -e "${C_CS}${YELLOW}⚠ COMMUNITY SCRIPT FOUND — not run${NC}; update ${cs_slug:-this app} by hand or move it off community scripts"
+    ct_skipped="community script (${cs_slug:-unknown app}) found, not run — update by hand"
   fi
 
   # =========================================================================
-  # 4. DOCKER IMAGE UPDATES
+  # 3. DOCKER IMAGE UPDATES
   # =========================================================================
   local has_docker; has_docker=$(pct exec "$ctid" -- sh -c 'command -v docker >/dev/null 2>&1 && echo yes || echo no' 2>/dev/null)
 
@@ -1409,11 +1173,9 @@ scan_ct() {
 }
 
 # The end of every scan_ct that got as far as checking: decide whether the
-# apply has anything to do here, report, and save the state for act_ct. A
-# community script always counts: only running it tells whether it had work.
+# apply has anything to do here, report, and save the state for act_ct.
 finish_scan() {
-  if [[ "$ct_pkg" -gt 0 || ${#docker_todo[@]} -gt 0 ]] \
-     || [[ "$has_update" == "yes" && -z "$guard_reason" ]]; then
+  if [[ "$ct_pkg" -gt 0 || ${#docker_todo[@]} -gt 0 ]]; then
     ct_todo=1
   fi
   card_close $(( $(date +%s) - CT_START ))
@@ -1425,7 +1187,7 @@ finish_scan() {
 # PER-CONTAINER APPLY  (called in parallel, after the check and the prompt)
 # =============================================================================
 # Acts only on what scan_ct found and saved to $3: no package-list refresh, no
-# registry query, and no app check except the one after a community script.
+# registry query and no app check.
 # A CT with nothing to do prints nothing.
 act_ct() {
   local ctid="$1"
@@ -1441,7 +1203,7 @@ act_ct() {
   # these say what did. Until then ct_docker_unknown keeps the check's count,
   # which is what a CT that does nothing (or is deferred) reports.
   local ct_error=false ct_docker_updated=0
-  local ct_fail_note="" ct_fail_prio=0   # set when a failed community script was recovered (or not)
+  local ct_fail_note="" ct_fail_prio=0   # what failed, and the push priority it needs
   if [[ "$ct_todo" != 1 ]]; then
     emit_result
     return
@@ -1469,9 +1231,9 @@ act_ct() {
       [[ $hook_exit -eq 124 ]] && why="timed out after 60s"
       echo -e "${C_HOOK}${YELLOW}‖ DEFERRED${NC} — by ${hook} (${why}); nothing changed in this CT"
       [[ -n "$hook_out" ]] && printf '%s\n' "$hook_out" | tail -n 5 | sed "s/^/${ind}/"
-      # Keep a guard hold from the check: it still needs action after this.
+      # Keep what the check flagged: it still needs action after this.
       ct_skipped="${ct_skipped:+$ct_skipped; }deferred by hook ($why)"
-      ct_pkg=0 ct_community=0
+      ct_pkg=0
       card_close $(( $(date +%s) - CT_START ))
       emit_result
       return
@@ -1484,7 +1246,7 @@ act_ct() {
   if [[ "$(pct status "$ctid" 2>/dev/null | awk '{print $2}')" != "running" ]]; then
     echo -e "${C_SYS}${YELLOW}‖ STOPPED SINCE SCAN${NC} — not touched"
     ct_skipped="${ct_skipped:+$ct_skipped; }stopped since the check"
-    ct_pkg=0 ct_community=0
+    ct_pkg=0
     card_close $(( $(date +%s) - CT_START ))
     emit_result
     return
@@ -1532,134 +1294,7 @@ exit $rc')
   fi
 
   # =========================================================================
-  # 3. COMMUNITY SCRIPT UPDATE  (not when the guard held it back)
-  # =========================================================================
-  if [[ "$has_update" == "yes" && -z "$guard_reason" ]]; then
-    local g_app
-    # Roll-back point. A community script stops the app, replaces its files
-    # and bumps /root/.<app> before it builds, so a failure part-way leaves
-    # the app down, and every later run then sees "no update available". An
-    # instant ZFS snapshot of the rootfs lets a failure go back to exactly
-    # what was running (cs_recover). Root disk only, see ct_rootfs_dataset;
-    # the check found the dataset. What runs is read here, not in the check:
-    # it has to be what was running the moment before the script, after the
-    # package upgrade above.
-    local cs_snap="" cs_failed=false cs_t0 cs_before cs_old
-    cs_t0=$(date +%s)
-    cs_before=$(ct_running_services "$ctid")
-    if [[ -n "$cs_ds" ]]; then
-      cs_old=$(zfs list -H -t snapshot -o name -d 1 "$cs_ds" 2>/dev/null | grep '@pve-update-' | grep -v -- '-docker$' | paste -sd' ' -)
-      [[ -n "$cs_old" ]] && echo -e "${C_SNAP}${YELLOW}⚠ LEFT OVER${NC} — snapshot(s) from an earlier run: ${cs_old}"
-      if zfs snapshot "${cs_ds}@pve-update-${RUN_ID}" 2>/dev/null; then
-        cs_snap="${cs_ds}@pve-update-${RUN_ID}"
-        echo -e "${C_SNAP}$(ts) TAKEN ${cs_snap} (rolled back if the update fails)"
-      else
-        echo -e "${C_SNAP}${YELLOW}⚠ NO SNAPSHOT${NC} — couldn't snapshot ${cs_ds}, so a failed update can't be rolled back"
-      fi
-    else
-      echo -e "${C_SNAP}${YELLOW}⚠ NO SNAPSHOT${NC} — root disk is not on ZFS, so a failed update can't be rolled back"
-    fi
-    echo -e "${C_CS}$(ts) RUNNING UPDATE"
-    # Write the script to a temp file to avoid shell expansion of its content,
-    # then pipe 'yes' to auto-answer interactive prompts (read -p, etc.).
-    local _tmp="/tmp/.pve_update_$$_${ctid}"
-    printf '%s\n' "$update_cmd" | pct exec "$ctid" -- bash -c "cat > $_tmp"
-    # CI=true / NPM_CONFIG_YES tell Node package managers (pnpm/npm) they're
-    # non-interactive, so they skip TTY-gated prompts that 'yes |' can't answer.
-    # tee streams the output live AND keeps a copy so we can replay the tail on
-    # failure (sed -u indents it into the card as it streams). Real pipeline
-    # (not $( )), so PIPESTATUS[1] is the timeout/pct exit.
-    # 300s, not 120s: community scripts that rebuild a Node/Next.js app
-    # (homepage runs pnpm install + pnpm build) routinely need 2-5 minutes in a
-    # constrained LXC. A timeout kill surfaces as exit 124 in the failure tail.
-    local _clog="/tmp/.pve_clog_$$_${ctid}"
-    yes 2>/dev/null | timeout 300 pct exec "$ctid" -- bash -c "
-      export DEBIAN_FRONTEND=noninteractive
-      export TERM=xterm
-      export CI=true
-      export NPM_CONFIG_YES=true
-      # The community-scripts engine runs under 'set -u' and reads HOME when
-      # it installs per-tool runtimes (uv, deno, pnpm). A non-login 'pct exec'
-      # shell never sets HOME, so without this the update aborts with 'HOME:
-      # unbound variable' -- sometimes after the script has already stopped
-      # the app's service, leaving it down until the next run. These scripts
-      # run as root inside the CT.
-      export HOME=/root
-      ${extra_env:+export $extra_env; }
-      bash $_tmp
-    " 2>&1 | tee "$_clog" | sed -u "s/^/${ind}/"
-    local community_exit=${PIPESTATUS[1]}
-    pct exec "$ctid" -- rm -f "$_tmp" 2>/dev/null || true
-    if [[ $community_exit -eq 0 ]]; then
-      echo -e "${C_CS}${GREEN}✔ COMPLETE — community script update${NC}"
-      # The check read the app versions before this ran. Ask again for the
-      # apps it updates that were behind, so the summary isn't stale. The
-      # script has just restarted the app, and a .NET app takes a while to
-      # answer again: retry until a minute has passed. Compared against the
-      # update list fetched above, so each try is one local status call.
-      local -a a_left=()
-      for g_app in "${arr_apps[@]}"; do
-        [[ -n "${arr_behind[$g_app]:-}" && -n "${arr_by_cs[$g_app]:-}" ]] && a_left+=("$g_app")
-      done
-      local a_name a_now a_newest a_deadline=$((SECONDS + 60))
-      local -A a_seen=()
-      while [[ ${#a_left[@]} -gt 0 ]]; do
-        a_seen=()
-        while IFS='|' read -r a_name a_now _; do
-          [[ -n "$a_now" && " ${a_left[*]} " == *" $a_name "* ]] || continue
-          a_seen[$a_name]=1
-          a_newest=$(max_version "$a_now,${arr_offered[$a_name]}")
-          if [[ "$a_newest" == "$a_now" ]]; then
-            ct_app_behind=$((ct_app_behind - 1))
-            echo -e "${C_ARR}${WHITE}${a_name}${NC} now on ${a_now}   ${GREEN}✔ NEWEST BUILD${NC}"
-          else
-            echo -e "${C_ARR}${WHITE}${a_name}${NC} still on ${a_now} ${CYAN}━▶${NC} ${GREEN}${a_newest}${NC}   ${YELLOW}▲ BEHIND${NC}"
-          fi
-        done < <(pct exec "$ctid" -- env ARR_ONLY="${a_left[*]}" sh -c "$ARR_PROBE" </dev/null 2>/dev/null)
-        local -a a_next=()
-        for a_name in "${a_left[@]}"; do [[ -n "${a_seen[$a_name]:-}" ]] || a_next+=("$a_name"); done
-        a_left=("${a_next[@]}")
-        [[ ${#a_left[@]} -gt 0 && $SECONDS -lt $a_deadline ]] || break
-        sleep 5
-      done
-      for a_name in "${a_left[@]}"; do
-        echo -e "${C_ARR}${WHITE}${a_name}${NC}   ${YELLOW}⚠ NOT RE-CHECKED${NC} — didn't answer within a minute of the update"
-      done
-    elif grep -qiE 'storage too low|dangerously low|too low in unattended|low disk' "$_clog" 2>/dev/null; then
-      # The community script aborted itself as a precondition (not enough free
-      # disk), which is safe/correct — treat it as a skip, not a failure, so it
-      # doesn't clutter the "Failed CTs" line. Free up space and re-run.
-      ct_skipped="low disk space"
-      echo -e "${C_CS}${RED}✖ WITHHELD${NC} — community script skipped: low disk space in this container."
-      echo -e "${C_IND}Free space (e.g. 'pct resize ${ctid} rootfs +2G') and re-run."
-    elif grep -qiE 'does not match the recommended|skipping update' "$_clog" 2>/dev/null; then
-      # Same class as low disk: the community script refuses to run because the
-      # container OS is older than the version it targets. Deliberately NOT
-      # bypassed automatically — unlike UPDATE_HOMEBRIDGE_FORCE, which clears a
-      # guard that misfires on us, this one is correct: the OS really is old,
-      # and the project says bypassing may break the app with no support. That
-      # is the operator's call, so surface it and let them decide.
-      local _osmsg; _osmsg=$(grep -iE 'does not match the recommended' "$_clog" 2>/dev/null | head -n1 | sed 's/^[[:space:]]*//')
-      ct_skipped="OS version mismatch"
-      echo -e "${C_CS}${RED}✖ WITHHELD${NC} — community script skipped: container OS is older than it expects."
-      [[ -n "$_osmsg" ]] && echo -e "${C_IND}${_osmsg}"
-      echo -e "${C_IND}Upgrade the container OS, or opt in to the project's documented"
-      echo -e "${C_IND}bypass inside CT ${ctid} (unsupported — may break the app)."
-    else
-      echo -e "${C_CS}${RED}✖ FAULT — community script failed (exit $community_exit); last output:${NC}"
-      tail -20 "$_clog" 2>/dev/null | sed "s/^/${ind}/"
-      ct_error=true
-      cs_failed=true
-      cs_recover
-    fi
-    # Success, or a script that declined before changing anything: the
-    # snapshot has done its job. cs_recover keeps it if a rollback failed.
-    [[ -n "$cs_snap" && "$cs_failed" != true ]] && zfs destroy "$cs_snap" 2>/dev/null
-    rm -f "$_clog" 2>/dev/null || true
-  fi
-
-  # =========================================================================
-  # 4. DOCKER IMAGE UPDATES  (only the containers the check queued)
+  # 3. DOCKER IMAGE UPDATES  (only the containers the check queued)
   # =========================================================================
   local item cname cimage pulled=0 dk_snap="" dk_snap_tried=false
   local -a dk_recreated=()
@@ -1827,7 +1462,7 @@ run_phase() {
   done
 
   # Print each CT's block as soon as that CT finishes, rather than in submission
-  # order — otherwise one slow CT (a multi-minute community-script rebuild)
+  # order — otherwise one slow CT (a long apt run or image pull)
   # hides every other CT's finished output, which over SSH looks like a hang.
   # Polled with kill -0 rather than 'wait -n -p' (bash 5.1+) for portability,
   # and so each tick can redraw the live status line on a terminal.
@@ -1873,14 +1508,13 @@ run_phase() {
 # Sum the per-CT lines in $1 into the global counters (host packages
 # included), replacing whatever the previous phase left there.
 tally_results() {
-  TOTAL_PKG=$HOST_PKG TOTAL_COMMUNITY=0
+  TOTAL_PKG=$HOST_PKG
   TOTAL_DOCKER_UPDATED=0 TOTAL_DOCKER_PINNED=0 TOTAL_DOCKER_UNKNOWN=0
   TOTAL_APP_FOUND=0 TOTAL_APP_BEHIND=0 TOTAL_APP_UNKNOWN=0 TOTAL_TODO_CTS=0
   FAILED_CTS=() SKIPPED_CTS=() NO_PATH_APPS=() CONF_KEPT=() FAIL_PRIO=0
-  local r_pkg r_comm r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio r_kept
-  while IFS='|' read -r r_pkg r_comm r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio r_kept; do
+  local r_pkg r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio r_kept
+  while IFS='|' read -r r_pkg r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio r_kept; do
     TOTAL_PKG=$((TOTAL_PKG + r_pkg))
-    TOTAL_COMMUNITY=$((TOTAL_COMMUNITY + r_comm))
     TOTAL_DOCKER_UPDATED=$((TOTAL_DOCKER_UPDATED + r_dock_upd))
     TOTAL_DOCKER_PINNED=$((TOTAL_DOCKER_PINNED + r_dock_pin))
     TOTAL_DOCKER_UNKNOWN=$((TOTAL_DOCKER_UNKNOWN + r_dock_unk))
@@ -1962,8 +1596,8 @@ print_summary() {
   if [[ "$TOTAL_DOCKER_UNKNOWN" -gt 0 ]]; then
     row+="${sep}${YELLOW}UNCHECKED ${TOTAL_DOCKER_UNKNOWN}${NC}"
   fi
-  # *arr apps are reported, never updated here (their own updater or the
-  # community script does that), so the same wording fits both modes. Only on
+  # *arr apps are reported, never updated here (their own updater does that),
+  # so the same wording fits both modes. Only on
   # hosts that run any: elsewhere a permanent "0" would just be noise.
   if [[ "$TOTAL_APP_FOUND" -gt 0 ]]; then
     row+="${sep}${CYAN}ARR BEHIND${NC} ${WHITE}${TOTAL_APP_BEHIND}${NC}"
@@ -1981,7 +1615,7 @@ print_summary() {
   local img_note="images with updates"
   [[ "$MODE" == "apply" && "$1" != "pending" ]] && img_note="images updated"
   echo -e " ${DIM}IMG = ${img_note} · PIN = pinned (manual bump) · HOLD = skipped · FAULT = failed${NC}"
-  echo -e " ${CYAN}UNITS${NC} ${#CTS[@]} scanned · ${CYAN}CS${NC} ${TOTAL_COMMUNITY} community-script CTs · ${CYAN}PVE HOST${NC} $([[ "$INCLUDE_HOST" == true ]] && echo included || echo skipped) · ${CYAN}ELAPSED${NC} ${TOTAL_ELAPSED}s"
+  echo -e " ${CYAN}UNITS${NC} ${#CTS[@]} scanned · ${CYAN}PVE HOST${NC} $([[ "$INCLUDE_HOST" == true ]] && echo included || echo skipped) · ${CYAN}ELAPSED${NC} ${TOTAL_ELAPSED}s"
   [[ "$TOTAL_DOCKER_UNKNOWN" -gt 0 || "$TOTAL_APP_UNKNOWN" -gt 0 ]] && \
     echo -e " ${DIM}UNCHECKED: see the per-container detail above${NC}"
 
@@ -1998,9 +1632,9 @@ print_summary() {
     done
   fi
 
-  # Skips are preconditions the community script declined (low disk, OS mismatch)
-  # or that the major-version guard refused — not failures, but list them so
-  # they don't silently look like successes.
+  # Skips need the operator (a community script found, a hook deferral, a CT
+  # stopped since the check) — not failures, but list them so they don't
+  # silently look like successes.
   if [[ ${#SKIPPED_CTS[@]} -gt 0 ]]; then
     echo ""
     echo -e " ${CYAN}SKIPPED — NEEDS ACTION${NC}"
@@ -2075,8 +1709,8 @@ if [[ "$MODE" == "apply" ]]; then
   # a terminal and without -y was refused before the check). It fails safe:
   # if stdin ever hit EOF here, read leaves _reply empty → "no changes". The
   # apply acts on what the check found rather than checking again: the
-  # packages are the ones listed above, while a Docker pull or a community
-  # script takes whatever is newest when it runs.
+  # packages are the ones listed above, while a Docker pull takes whatever is
+  # newest when it runs.
   if [[ "$ASSUME_YES" != true ]]; then
     read -r -p "$(echo -e " ${YELLOW}▶▶${NC} ${WHITE}ARM UPDATE SEQUENCE? [Y/N]${NC} ")" _reply
     if [[ ! "$_reply" =~ ^[Yy]$ ]]; then

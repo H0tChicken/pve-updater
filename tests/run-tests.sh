@@ -18,8 +18,8 @@ CT=9104
 PASS=0 FAIL=0
 FAILED_NAMES=()
 
-# A fresh fake CT. Profilarr and cron run; the community script is for
-# profilarr; the rootfs is a ZFS subvol unless the scenario says otherwise.
+# A fresh fake CT. Profilarr and cron run; no community script unless the
+# scenario sets cs; the rootfs is a ZFS subvol unless the scenario says otherwise.
 setup() {
   S=$(mktemp -d)
   echo running > "$S/status"
@@ -32,7 +32,6 @@ setup() {
   : > "$S/fs/broken"
   cp "$S/fs/enabled" "$S/running"
   : > "$S/snapshots"; : > "$S/calls.log"
-  echo ok > "$S/cs_mode"
   printf 'PVE_UPDATE_NTFY=https://ntfy.example/homelab-updates\nPVE_UPDATE_NTFY_TOKEN=tk_secret123\n' > "$S/config"
 }
 
@@ -90,7 +89,6 @@ exists()  { [[ -e "$1" ]]; }
 missing() { [[ ! -e "$1" ]]; }
 equals()  { [[ "$1" == "$2" ]]; }
 empty()   { [[ ! -s "$1" ]]; }
-logdir()  { ls -d "$S"/logs/*-ct$CT-profilarr 2>/dev/null | head -n1; }
 
 begin() { _t="$1"; echo "• $1"; setup; }
 end() {
@@ -99,107 +97,10 @@ end() {
   if [[ $FAIL -gt 0 && -n "${KEEP:-}" ]]; then echo "    state kept in $S"; else rm -rf "$S"; fi
 }
 
-# --- 1. Success: snapshot taken, then removed; nothing pushed ----------------
-begin "success removes the pre-update snapshot and stays quiet"
-touch "$S/cs"
-hook "$CT" 0
-run
-check "exit 0"                      equals "$RC" 0
-check "snapshot was taken"          has "$S/calls.log" "^zfs snapshot VM-Pool/subvol-$CT-disk-0@pve-update-"
-check "hook, then snapshot, then script" equals \
-  "$(awk -v ct="$CT" '$0 == "hook " ct {print "hook"} /^zfs snapshot / {print "snapshot"} /bash \/tmp\/\.pve_update_/ {print "script"}' "$S/calls.log" | paste -sd'|' -)" \
-  "hook|snapshot|script"
-check "snapshot is gone"            empty "$S/snapshots"
-check "no rollback"                 hasnt "$S/calls.log" "^zfs rollback"
-check "no push"                     missing "$S/curl.args"
-check "no failure log"              equals "$(logdir)" ""
-end
-
-# --- 2. Failure: evidence saved, rolled back, app live, P4 push --------------
-begin "failure rolls back to a live state, logs it and pushes P4"
-touch "$S/cs"
-echo fail > "$S/cs_mode"; touch "$S/oom"
-run
-L=$(logdir)
-check "exit 1"                      equals "$RC" 1
-check "rolled back with -r"         has "$S/calls.log" "^zfs rollback -r VM-Pool/subvol-$CT-disk-0@pve-update-"
-check "CT running again"            equals "$(cat "$S/status")" running
-check "profilarr running again"     has "$S/running" "^profilarr\.service$"
-check "snapshot removed after rollback" empty "$S/snapshots"
-check "log dir created"             exists "$L"
-check "script output kept in full"  has "$L/community-script.log" "exit code 137"
-check "CT error files kept"         has "$L/ct-tmp-logs.txt" "EXIT_CODE=137"
-check "CT journal kept"             has "$L/ct-journal.txt" "Stopped profilarr.service"
-check "kernel OOM kept"             has "$L/kernel.txt" "oom_memcg=/lxc/$CT"
-check "services down listed"        has "$L/services.txt" "profilarr\.service"
-check "summary written"             has "$L/summary.txt" "rolled back"
-check "summary lists the failure"   has "$S/out" "$CT \(profilarr\): community script failed \(exit 137"
-check "summary names the log dir"   has "$S/out" "$L"
-check "push sent"                   exists "$S/curl.args"
-check "push is P4"                  has "$S/curl.args" "^Priority: 4$"
-check "push to the configured URL"  has "$S/curl.args" "^https://ntfy\.example/homelab-updates$"
-check "push names CT and outcome"   has "$S/curl.body" "$CT \(profilarr\).*rolled back"
-check "push mentions the OOM"       has "$S/curl.body" "out of memory"
-check "push names the log dir"      has "$S/curl.body" "$L"
-check "token sent on stdin"         has "$S/curl.stdin" "Authorization: Bearer tk_secret123"
-check "token not in argv"           hasnt "$S/curl.args" "tk_secret123"
-end
-
-# --- 3. Rollback itself fails: CT started anyway, snapshot kept, P5 ----------
-begin "failed rollback keeps the snapshot, starts the CT and pushes P5"
-touch "$S/cs"
-echo fail > "$S/cs_mode"; touch "$S/fail_rollback"
-run
-check "exit 1"                      equals "$RC" 1
-check "CT started anyway"           equals "$(cat "$S/status")" running
-check "snapshot kept"               has "$S/snapshots" "@pve-update-"
-check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
-check "push says rollback failed"   has "$S/curl.body" "rollback failed"
-check "push names the snapshot"     has "$S/curl.body" "VM-Pool/subvol-$CT-disk-0@pve-update-"
-end
-
-# --- 4. Rootfs not on ZFS: no snapshot possible, logged, P5 ------------------
-begin "non-ZFS rootfs: no snapshot, failure logged, P5"
-touch "$S/cs"
-rm -f "$S/zfs_ds"; echo "local-lvm:vm-$CT-disk-0" > "$S/rootfs"; echo "/dev/pve/vm-$CT-disk-0" > "$S/pvesm_path"
-echo fail > "$S/cs_mode"
-run
-check "exit 1"                      equals "$RC" 1
-check "no snapshot attempted"       hasnt "$S/calls.log" "^zfs snapshot"
-check "says it can't roll back"     has "$S/out" "not on ZFS"
-check "log dir created"             exists "$(logdir)"
-check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
-check "push says app still down"    has "$S/curl.body" "profilarr\.service"
-end
-
-# --- 5. No ntfy config: same recovery, no push -------------------------------
-begin "without ntfy config: still rolls back, sends nothing"
-touch "$S/cs"
-rm -f "$S/config"; echo fail > "$S/cs_mode"
-run
-check "exit 1"                      equals "$RC" 1
-check "rolled back"                 has "$S/calls.log" "^zfs rollback"
-check "no push"                     missing "$S/curl.args"
-end
-
-# --- 6. Low-disk skip: not a failure, no rollback, no push ------------------
-begin "low-disk skip: no rollback, snapshot removed, no push"
-touch "$S/cs"
-echo lowdisk > "$S/cs_mode"
-run
-check "exit 0"                      equals "$RC" 0
-check "snapshot was taken"          has "$S/calls.log" "^zfs snapshot "
-check "no rollback"                 hasnt "$S/calls.log" "^zfs rollback"
-check "snapshot removed"            empty "$S/snapshots"
-check "skips don't push"            missing "$S/curl.args"
-check "board lists the skip"        has "$S/out" "$CT \(profilarr\): low disk space"
-end
-
 # --- 7. Config is parsed, never executed -------------------------------------
 begin "config file values are read as data, not run"
-touch "$S/cs"
+touch "$S/apt_pending" "$S/apt_fail"
 printf 'PVE_UPDATE_NTFY=$(touch %s/pwned)\nPVE_UPDATE_NTFY_TOKEN="tk_quoted"\n' "$S" > "$S/config"
-echo fail > "$S/cs_mode"
 run
 check "command substitution not run" missing "$S/pwned"
 check "quotes stripped from token"  has "$S/curl.stdin" "Bearer tk_quoted\"$"
@@ -228,12 +129,12 @@ end
 
 # --- 10. A CT the check found nothing in is left alone by the apply ----------
 begin "an idle CT is checked but never touched by the apply step"
-touch "$S/cs"
+touch "$S/apt_pending"
 FAKE_CT2=9105; hook "$CT" 0; hook 9105 0
 run --apply -y --no-update-check "$CT" 9105
 check "exit 0"                      equals "$RC" 0
 check "idle CT was checked"         has "$S/calls.log" "^pct exec 9105 -- cat /usr/bin/update"
-check "busy CT was updated"         has "$S/calls.log" "bash /tmp/\.pve_update_"
+check "busy CT was updated"         has "$S/calls.log" "apt-get upgrade -y"
 check "busy CT's hook ran"          has "$S/calls.log" "^hook $CT$"
 check "idle CT's hook never ran"    hasnt "$S/calls.log" "^hook 9105$"
 check "idle CT never snapshotted"   hasnt "$S/calls.log" "^zfs snapshot .*9105"
@@ -243,14 +144,14 @@ end
 
 # --- 11. Hook defers the CT after the check ----------------------------------
 begin "hook deferral: checked first, then deferred untouched, no push"
-touch "$S/cs"
+touch "$S/apt_pending"
 hook "$CT" 1
 run
 check "exit 0"                      equals "$RC" 0
 check "checked before the hook"     equals "$(grep -nE '^(pct exec '"$CT"' -- cat /usr/bin/update|hook '"$CT"')$' "$S/calls.log" | cut -d: -f2- | paste -sd'|' -)" "pct exec $CT -- cat /usr/bin/update|hook $CT"
 check "shows DEFERRED"              has "$S/out" "DEFERRED"
 check "no snapshot"                 hasnt "$S/calls.log" "^zfs snapshot"
-check "community script not run"    hasnt "$S/calls.log" "bash /tmp/\.pve_update_"
+check "apt not run"                 hasnt "$S/calls.log" "apt-get upgrade -y"
 check "listed as a skip"            has "$S/out" "deferred by hook \(exit 1\)"
 check "no push"                     missing "$S/curl.args"
 end
@@ -287,34 +188,6 @@ check "listed as a skip"            has "$S/out" "$CT \(profilarr\): stopped sin
 check "no push"                     missing "$S/curl.args"
 end
 
-# --- 14. CT stopped while its script ran: rolled back, not started ----------
-begin "CT stopped during a failing script is rolled back but left stopped"
-touch "$S/cs"
-echo failstop > "$S/cs_mode"
-run
-check "exit 1"                      equals "$RC" 1
-check "rolled back"                 has "$S/calls.log" "^zfs rollback"
-check "not started"                 hasnt "$S/calls.log" "^pct start"
-check "still stopped"               equals "$(cat "$S/status")" stopped
-check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
-check "push says it was left stopped" has "$S/curl.body" "left stopped"
-end
-
-# --- 15. Guard-held script: apt still applies, nothing else ------------------
-begin "guard-held community script: apt applies, no snapshot, no script, no push"
-touch "$S/cs"
-echo sonarr > "$S/cs_slug"; touch "$S/apt_pending"
-echo "sonarr|5.0.1.100|develop|builtin|True|4.0.15.2941|5.0.1.100||" > "$S/arr"
-run
-check "exit 0"                      equals "$RC" 0
-check "held in the check"           has "$S/out" "WITHHELD"
-check "apt applied"                 has "$S/calls.log" "apt-get upgrade -y"
-check "no zfs call at all"          hasnt "$S/calls.log" "^zfs "
-check "script not run"              hasnt "$S/calls.log" "bash /tmp/\.pve_update_"
-check "listed as a skip"            has "$S/out" "sonarr has run 5\.0\.1\.100, a newer major"
-check "no push"                     missing "$S/curl.args"
-end
-
 # --- 16. --apt-only --apply: packages only ----------------------------------
 begin "--apt-only --apply upgrades packages and nothing else"
 touch "$S/apt_pending"
@@ -323,31 +196,6 @@ check "exit 0"                      equals "$RC" 0
 check "apt applied"                 has "$S/calls.log" "apt-get upgrade -y"
 check "no zfs call at all"          hasnt "$S/calls.log" "^zfs "
 check "script not run"              hasnt "$S/calls.log" "bash /tmp/\.pve_update_"
-end
-
-# --- 17. The CT won't stop: no rollback, no start, snapshot kept, P5 ---------
-begin "CT that won't stop: no rollback, snapshot kept, P5"
-touch "$S/cs"
-echo fail > "$S/cs_mode"; touch "$S/fail_stop"
-run
-check "exit 1"                      equals "$RC" 1
-check "no rollback"                 hasnt "$S/calls.log" "^zfs rollback"
-check "not started"                 hasnt "$S/calls.log" "^pct start"
-check "snapshot kept"               has "$S/snapshots" "@pve-update-"
-check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
-check "push says snapshot kept"     has "$S/curl.body" "snapshot kept"
-end
-
-# --- 18. Rolled back, but the CT won't start: P5, snapshot gone -------------
-begin "rolled back but the CT stays down: P5, snapshot destroyed"
-touch "$S/cs"
-echo fail > "$S/cs_mode"; touch "$S/fail_start"
-run
-check "exit 1"                      equals "$RC" 1
-check "rolled back"                 has "$S/calls.log" "^zfs rollback"
-check "snapshot destroyed"          empty "$S/snapshots"
-check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
-check "push says it didn't start"   has "$S/curl.body" "didn't start"
 end
 
 # --- 19. Ctrl-C while an apt upgrade fails ----------------------------------
@@ -464,6 +312,52 @@ run
 check "exit 0"                      equals "$RC" 0
 check "says no snapshot"            has "$S/out" "NO SNAPSHOT — root disk is not on ZFS"
 check "container recreated"         exists "$S/recreated"
+end
+
+# --- 29. Community script found: warned, listed, never run -------------------
+begin "community script found: warned on the card and board, never run"
+touch "$S/cs"
+run
+check "exit 0"                      equals "$RC" 0
+check "card warns"                  has "$S/out" "COMMUNITY SCRIPT FOUND — not run"
+check "board lists it"              has "$S/out" "SKIPPED — NEEDS ACTION"
+check "board names CT and app"      has "$S/out" "$CT \(profilarr\): community script \(profilarr\) found, not run — update by hand"
+check "script never run"            hasnt "$S/calls.log" "bash /tmp/\.pve_update_"
+check "no zfs call"                 hasnt "$S/calls.log" "^zfs "
+check "no push"                     missing "$S/curl.args"
+end
+
+# --- 30. Same in check mode ---------------------------------------------------
+begin "community script found in check mode: same warning"
+touch "$S/cs"
+run --no-update-check "$CT"
+check "exit 0"                      equals "$RC" 0
+check "card warns"                  has "$S/out" "COMMUNITY SCRIPT FOUND — not run"
+check "board names CT and app"      has "$S/out" "$CT \(profilarr\): community script \(profilarr\) found, not run — update by hand"
+end
+
+# --- 31. Community script + apt pending: apt applies, script never runs ------
+begin "community script and an apt upgrade: apt applies, script never runs"
+touch "$S/cs" "$S/apt_pending"
+run
+check "exit 0"                      equals "$RC" 0
+check "apt applied"                 has "$S/calls.log" "apt-get upgrade -y"
+check "script never run"            hasnt "$S/calls.log" "bash /tmp/\.pve_update_"
+check "no zfs call"                 hasnt "$S/calls.log" "^zfs "
+end
+
+# --- 32. *arr report: who keeps the app current ------------------------------
+begin "*arr report: built-in automatic updater vs no update path"
+echo "radarr|7.0.1|develop|builtin|True|7.0.1|" > "$S/arr"
+run --no-update-check "$CT"
+check "newest build"                has "$S/out" "radarr.* 7\.0\.1 \(develop\).*NEWEST BUILD"
+check "updates itself"              has "$S/out" "updates itself"
+check "no community-script talk"    hasnt "$S/out" "community script"
+echo "radarr|7.0.1|develop|builtin|False|7.0.1,7.0.2|" > "$S/arr"
+run --no-update-check "$CT"
+check "behind"                      has "$S/out" "7\.0\.2.*BEHIND"
+check "no automatic path"           has "$S/out" "No automatic update path"
+check "no community-script talk (2)" hasnt "$S/out" "community script"
 end
 
 echo ""

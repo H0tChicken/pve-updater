@@ -1013,8 +1013,11 @@ function localKind(spec) {
 }
 function latest(name) {
   try {
+    // npm is '#!/usr/bin/env node' and 'pct exec' gives a PATH without
+    // /opt/homebridge/bin: put this Node's own directory first.
+    const PATH = path.dirname(process.execPath) + ':' + (env.PATH || '/usr/bin:/bin');
     const out = execFileSync(npm, ['view', name + '@latest', 'version', 'engines', '--json'],
-      { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] });
+      { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'], env: { ...env, PATH } });
     const v = JSON.parse(out);
     if (typeof v === 'string') return { version: v, engines: {} };
     if (v && typeof v.version === 'string') return { version: v.version, engines: v.engines || {} };

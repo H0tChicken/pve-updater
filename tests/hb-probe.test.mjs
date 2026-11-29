@@ -19,7 +19,7 @@ const NPM = path.join(here, 'fakes-hb', 'npm');
 const SEMVER = path.join(execFileSync('npm', ['root', '-g'], { encoding: 'utf8' }).trim(), 'npm', 'node_modules', 'semver');
 
 // deps: { name: spec }, installed: { name: version }, registry: { name: {version, engines} | "fail" }
-function probe({ deps, installed = {}, registry = {} }) {
+function probe({ deps, installed = {}, registry = {}, envPath = process.env.PATH }) {
   assert.ok(PROBE, "HB_PROBE=$(cat <<'JS' ... JS) not found in pve-update.sh");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hbp-'));
   fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ dependencies: deps }));
@@ -33,7 +33,7 @@ function probe({ deps, installed = {}, registry = {} }) {
   fs.writeFileSync(calls, '');
   const r = spawnSync(process.execPath, ['-e', PROBE], {
     encoding: 'utf8',
-    env: { PATH: process.env.PATH, HB_DIR: dir, HB_NPM: NPM, HB_SEMVER: SEMVER, HB_NODE_VERSION: 'v26.13.1',
+    env: { PATH: envPath, HB_DIR: dir, HB_NPM: NPM, HB_SEMVER: SEMVER, HB_NODE_VERSION: 'v26.13.1',
            HB_FAKE_REGISTRY: path.join(dir, 'registry.json'), HB_FAKE_CALLS: calls },
   });
   const out = { status: r.status, stderr: r.stderr, lines: r.stdout.split('\n').filter(Boolean), calls: fs.readFileSync(calls, 'utf8') };
@@ -162,4 +162,10 @@ test('up to date is current; core comes first; output ends with #done', () => {
   });
   assert.equal(o.status, 0, o.stderr);
   assert.deepEqual(o.lines, ['pkg|homebridge|2.5.1|2.5.1|current|', 'pkg|homebridge-x|1.0.0|1.0.0|current|', '#done']);
+});
+
+test('npm runs even when node is not on PATH (pct exec gives a minimal PATH)', () => {
+  const o = probe({ deps: { homebridge: '^2.5.0' }, installed: { homebridge: '2.5.0' }, registry: { homebridge: { version: '2.5.1' } },
+                    envPath: '/usr/sbin:/usr/bin:/sbin:/bin' });
+  assert.equal(line(o, 'homebridge'), 'pkg|homebridge|2.5.0|2.5.1|update|');
 });

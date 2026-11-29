@@ -840,6 +840,7 @@ echo "#done"
 #   minor/patch releases always are.
 # HB_DIR, HB_NPM, HB_SEMVER and HB_NODE_VERSION override the paths and the Node
 # version for tests/hb-probe.test.mjs.
+# shellcheck disable=SC2034  # TEMP until the check step (Task 4) uses it
 HB_PROBE=$(cat <<'JS'
 'use strict';
 const fs = require('fs');

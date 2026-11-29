@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016  # file-wide: single-quoted $ patterns are literal on purpose
 # =============================================================================
 # tests/run-tests.sh — scenario tests for the apply step and its rollback path
 # =============================================================================

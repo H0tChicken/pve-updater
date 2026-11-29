@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016  # file-wide: single-quoted $1/$m in 'pct exec ... sh -c' expand inside the CT, on purpose
 # =============================================================================
 # pve-update.sh — Proxmox Host + LXC Update Checker & Applier
 # =============================================================================
@@ -257,6 +258,7 @@ self_update() {
   # the script's final exit — after this function has returned on the success
   # path — when $tmp/$tmpsig (locals) would already be out of scope. mktemp names
   # never contain quotes, so embedding them literally is safe.
+  # shellcheck disable=SC2064  # expand now on purpose: see above
   trap "rm -f -- '$tmp' '$tmpsig' 2>/dev/null" EXIT
 
   echo -e "  ${CYAN}[self-update]${NC} Downloading latest from GitHub..."
@@ -596,6 +598,7 @@ trap '_on_signal 143' TERM
 # Highest of the comma-separated versions in $1, or nothing if it's empty.
 max_version() {
   [[ -n "${1//,/}" ]] || return 0
+  # shellcheck disable=SC2086  # split on purpose: one version per word
   printf '%s\n' ${1//,/ } | sort -V | tail -n1
 }
 
@@ -759,6 +762,7 @@ act_host() {
 check_host_reboot() {
   local running_kernel newest_kernel kernel="" reboot_needed=false
   running_kernel=$(uname -r)
+  # shellcheck disable=SC2012  # kernel version directories: plain names
   newest_kernel=$(ls -1 /lib/modules 2>/dev/null | sort -V | tail -n1)
 
   if [[ -n "$newest_kernel" && "$newest_kernel" != "$running_kernel" \
@@ -943,6 +947,7 @@ scan_ct() {
       ct_pkg=$((ct_pkg + apk_count))
       echo -e "${C_PKG}$(gauge "$apk_count")  ${YELLOW}${apk_count} PENDING${NC}"
       local ind; ind=$(printf '%b' "$C_IND")
+      # shellcheck disable=SC2001  # prefixes every line of a multi-line value
       echo "$apk_upgrades" | sed "s/^/${ind}/"
     else
       echo -e "${C_PKG}${GREEN}✔ UP TO DATE${NC}"

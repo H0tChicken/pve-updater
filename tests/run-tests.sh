@@ -564,6 +564,62 @@ check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
 check "push names both"             has "$S/curl.body" "web \(restarting\).*homebridge update failed"
 end
 
+# --- 48. Crash loop: healthy at first, then a new start line: rolled back ----
+begin "homebridge healthy at first, then restarted by hb-service (crash loop): rolled back, P4"
+hb_apply_setup; hb_log 2.5.1 3.2.4 300 10:16 > "$S/hb_log_after2"
+run
+check "exit 1"                      equals "$RC" 1
+check "not reported updated"        hasnt "$S/out" "UPDATED —"
+check "rolled back"                 has "$S/calls.log" "^zfs rollback -r .*-homebridge$"
+check "push names it"               has "$S/curl.body" "restarted again"
+end
+
+# --- 49. A plugin disabled in the UI never logs Loaded plugin: still updates -
+begin "homebridge with a plugin disabled in the UI: update verified, no rollback"
+hb_apply_setup
+printf '%s\n' "#owner|homebridge|/home/homebridge" "pkg|homebridge|2.5.0|2.5.1|update|" \
+  "pkg|@homebridge-plugins/homebridge-lutron|3.2.3|3.2.4|update|" "pkg|@xenuiswatching/homebridge-hubspace|2.3.3||local|installed from file — not updated" \
+  "pkg|homebridge-off|1.0.0|1.0.0|current|" "#done" > "$S/hb_probe"
+printf '[11/29/2026, 10:12:46 AM] Disabled plugin: homebridge-off@1.0.0\n' >> "$S/hb_log_before"
+printf '[11/29/2026, 10:15:46 AM] Disabled plugin: homebridge-off@1.0.0\n' >> "$S/hb_log_after"
+run
+check "exit 0"                      equals "$RC" 0
+check "updated"                     has "$S/out" "UPDATED — "
+check "no rollback"                 hasnt "$S/calls.log" "^zfs rollback"
+end
+
+# --- 50. Rolled back, but Homebridge itself doesn't come back: P5 ------------
+begin "homebridge rolled back but homebridge.service doesn't run again: P5"
+hb_apply_setup
+printf '[11/29/2026, 10:15:46 AM] ERROR LOADING PLUGIN @homebridge-plugins/homebridge-lutron:\n' >> "$S/hb_log_after"
+echo homebridge.service >> "$S/fs/broken"
+run
+check "exit 1"                      equals "$RC" 1
+check "rolled back"                 has "$S/calls.log" "^zfs rollback -r .*-homebridge$"
+check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
+check "push names it"               has "$S/curl.body" "still not running: homebridge\.service"
+end
+
+# --- 51. Verification fails with no snapshot: Homebridge left broken, P5 -----
+begin "homebridge check fails on a non-ZFS root disk: left on the failed update, P5"
+hb_apply_setup; rm -f "$S/zfs_ds"
+printf '[11/29/2026, 10:15:46 AM] ERROR LOADING PLUGIN @homebridge-plugins/homebridge-lutron:\n' >> "$S/hb_log_after"
+run
+check "exit 1"                      equals "$RC" 1
+check "no rollback"                 hasnt "$S/calls.log" "^zfs rollback"
+check "push is P5"                  has "$S/curl.args" "^Priority: 5$"
+check "push says left broken"       has "$S/curl.body" "Homebridge left on the failed update"
+end
+
+# --- 52. A log read that hangs is cut off, the next one counts ----------------
+begin "homebridge log read that hangs after the restart: cut off, update verified"
+hb_apply_setup; touch "$S/hb_hang_once"
+t0=$SECONDS; run; took=$((SECONDS - t0))
+check "exit 0"                      equals "$RC" 0
+check "updated"                     has "$S/out" "UPDATED — "
+check "cut off, not waited out (${took}s)" test "$took" -lt 45
+end
+
 echo ""
 echo "passed: $PASS  failed: $FAIL"
 for n in "${FAILED_NAMES[@]}"; do echo "  ✘ $n"; done

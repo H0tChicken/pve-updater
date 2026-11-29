@@ -666,16 +666,20 @@ list_minus() {
 # After an apply step failed in a CT: keep the evidence, roll the root disk back
 # to the step's snapshot ($1, may be empty), start the CT, and check that what
 # was running before the step ($4, from ct_running_services at time $5) runs
-# again. $2 says what failed, $3 is the evidence dir (the caller has put its own
+# again, including the services in $6 (the step's own, e.g. homebridge.service:
+# one that runs but misbehaves still has to come back after the rollback).
+# $2 says what failed, $3 is the evidence dir (the caller has put its own
 # files there). Reads act_ct's ctid and ct_hostname; adds to ct_fail_note and
 # raises ct_fail_prio (never lowers it). Prints into act_ct's card.
 # The evidence goes first because the rollback wipes it from inside the CT.
 # A rollback restarts the whole CT and loses what it wrote since the snapshot.
 ct_rollback() {
-  local snap="$1" what="$2" dir="$3" before="$4" t0="$5"
+  local snap="$1" what="$2" dir="$3" before="$4" t0="$5" must="${6:-}"
   local after down oom=false prio
   after=$(ct_running_services "$ctid")
   down=$(list_minus "$before" "$after")
+  # The step's own services that ran before the step, whatever state they're in now.
+  down=$(printf '%s\n%s\n' "$down" "$(list_minus "$must" "$(list_minus "$must" "$before")")" | sed '/^$/d' | sort -u)
   pct exec "$ctid" -- sh -c "command -v journalctl >/dev/null && journalctl --no-pager -q -S @$t0 | tail -n 1000" \
     </dev/null > "$dir/ct-journal.txt" 2>&1
   # A cgroup OOM kill names the CT on the line before the kill itself.
@@ -756,8 +760,10 @@ ct_rollback() {
 # Homebridge in CT $1 right now: 'active=<systemctl is-active>', then its log
 # from the LAST 'Started Homebridge v' line on, colour codes stripped. Keyed on
 # that line, never on a line count: the log may be truncated when it restarts.
+# Bounded (20 s): a read that hangs (seen in this CT: a stuck page-cache page)
+# comes back empty, which counts as "not healthy yet".
 hb_state() {
-  pct exec "$1" -- sh -c '
+  timeout 20 pct exec "$1" -- sh -c '
     echo "active=$(systemctl is-active homebridge 2>/dev/null)"
     f=/var/lib/homebridge/homebridge.log
     n=$(grep -n "Started Homebridge v" "$f" 2>/dev/null | tail -n1 | cut -d: -f1)
@@ -765,14 +771,17 @@ hb_state() {
 }
 
 # Why Homebridge isn't healthy after its update, from one hb_state reading ($1)
-# and the start line logged before the restart ($2); prints nothing when it is.
+# and the reading taken before the restart ($2); prints nothing when it is.
 # Healthy: the service is active, a NEW start line names the expected core
-# (hb_core), every plugin in hb_expect logged 'Loaded plugin: <name>@<ver>', no
-# plugin failed to load, and every child bridge that initialised has started.
+# (hb_core), every plugin in hb_expect that loaded before the restart logged
+# 'Loaded plugin: <name>@<ver>' (a plugin disabled in the UI logs 'Disabled
+# plugin' instead, and must not count), no plugin failed to load, and every
+# child bridge that initialised has started.
 hb_problem() {
-  local st="$1" prev="$2" start e init ok
+  local st="$1" before="$2" prev start e init ok
   local active="${st%%$'\n'*}"
   [[ "$active" == "active=active" ]] || { echo "homebridge.service is ${active#active=}"; return; }
+  prev=$(grep -m1 'Started Homebridge v' <<< "$before")
   start=$(grep -m1 'Started Homebridge v' <<< "$st")
   [[ -n "$start" && "$start" != "$prev" ]] || { echo "no new start in its log"; return; }
   if [[ "$start" != *"Started Homebridge v${hb_core} "* ]]; then
@@ -781,6 +790,7 @@ hb_problem() {
   e=$(grep -m1 -o 'ERROR LOADING PLUGIN [^:]*' <<< "$st")
   [[ -z "$e" ]] || { echo "$e"; return; }
   for e in "${hb_expect[@]}"; do
+    grep -qF "Loaded plugin: ${e%|*}@" <<< "$before" || continue
     grep -qF "Loaded plugin: ${e%|*}@${e##*|}" <<< "$st" || { echo "${e%|*}@${e##*|} not loaded"; return; }
   done
   init=$(grep -c 'Initializing child bridge' <<< "$st")
@@ -1741,9 +1751,10 @@ exit $rc')
     echo -e "${C_HB}$(ts) UPDATING HOMEBRIDGE — ${hb_todo[*]}"
     rootfs_snapshot "$ctid" homebridge "Homebridge update"
     local hb_snap="$step_snap" hb_t0 hb_before hb_prev hb_now="" hb_why="" hb_log hb_npm_exit i
+    local hb_installed=false hb_start
     hb_t0=$(date +%s)
     hb_before=$(ct_running_services "$ctid")
-    hb_prev=$(hb_state "$ctid" | grep -m1 'Started Homebridge v')
+    hb_prev=$(hb_state "$ctid")
     hb_log=$(mktemp)
     timeout 300 pct exec "$ctid" -- runuser -u "$hb_owner" -- env HOME="$hb_home" PATH=/opt/homebridge/bin:/usr/bin:/bin \
       sh -c 'cd /var/lib/homebridge && npm install --omit=dev --save "$@"' _ "${hb_todo[@]}" \
@@ -1751,7 +1762,7 @@ exit $rc')
     hb_npm_exit=${PIPESTATUS[0]}
     if [[ $hb_npm_exit -ne 0 ]]; then
       hb_why="homebridge update failed (npm exit ${hb_npm_exit}$([[ $hb_npm_exit -eq 124 ]] && echo ", timed out"))"
-    elif ! pct exec "$ctid" -- systemctl restart homebridge </dev/null >/dev/null 2>&1; then
+    elif hb_installed=true; ! timeout 60 pct exec "$ctid" -- systemctl restart homebridge </dev/null >/dev/null 2>&1; then
       hb_why="homebridge didn't restart"
     else
       echo -e "${C_HB}$(ts) RESTARTED — waiting for Homebridge, its plugins and child bridges"
@@ -1762,6 +1773,23 @@ exit $rc')
         hb_why=$(hb_problem "$hb_now" "$hb_prev")
         [[ -z "$hb_why" ]] && break
       done
+      # Healthy once isn't enough: a plugin that loads and then throws makes
+      # hb-service restart Homebridge, and each restart logs a clean start.
+      # Thirty seconds on, the same start must still be the newest, still healthy.
+      if [[ -z "$hb_why" ]]; then
+        hb_start=$(grep -m1 'Started Homebridge v' <<< "$hb_now")
+        sleep 30
+        for (( i = 0; i < 3; i++ )); do
+          hb_now=$(hb_state "$ctid")
+          [[ -n "$hb_now" ]] && break
+          sleep 5
+        done
+        if [[ "$(grep -m1 'Started Homebridge v' <<< "$hb_now")" != "$hb_start" ]]; then
+          hb_why="restarted again within 30 s of starting (crash loop?)"
+        else
+          hb_why=$(hb_problem "$hb_now" "$hb_prev")
+        fi
+      fi
       [[ -n "$hb_why" ]] && hb_why="homebridge check failed after the update: ${hb_why}"
     fi
     if [[ -z "$hb_why" ]]; then
@@ -1774,7 +1802,13 @@ exit $rc')
       sed 's/\x1b\[[0-9;?]*[A-Za-z]//g' "$hb_log" > "$hb_dir/npm.log" 2>/dev/null
       [[ -z "$hb_now" ]] && hb_now=$(hb_state "$ctid")
       printf '%s\n' "$hb_now" > "$hb_dir/homebridge-after.log"
-      ct_rollback "$hb_snap" "$hb_why" "$hb_dir" "$hb_before" "$hb_t0"
+      ct_rollback "$hb_snap" "$hb_why" "$hb_dir" "$hb_before" "$hb_t0" homebridge.service
+      # Nothing to roll back to, and the new install is in place: Homebridge
+      # may be running, but not as it should.
+      if [[ -z "$hb_snap" && "$hb_installed" == true ]]; then
+        ct_fail_prio=5
+        add_fail_note "Homebridge left on the failed update"
+      fi
     fi
     rm -f "$hb_log"
   fi

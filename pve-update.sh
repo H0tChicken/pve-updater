@@ -628,7 +628,8 @@ ct_rootfs_dataset() {
 # names the step in the card: "container update", "Homebridge update"). A new
 # image or package may migrate the app's data on start, and nothing else undoes
 # that. Kept after success, because a bad migration can show up days later; the
-# next one for the same step in the same CT replaces it. Root disk only
+# previous one for the same step is removed only once the new update is known
+# good (prune_step_snapshots), so a failed update never leaves none. Root disk only
 # (ct_rootfs_dataset): data volumes such as a download disk are left out, a
 # snapshot there would pin every file deleted while it lives. Sets step_snap
 # (empty when none could be taken); prints into the card.
@@ -645,11 +646,19 @@ rootfs_snapshot() {
     return
   fi
   step_snap="${ds}@pve-update-${RUN_ID}-$2"
-  echo -e "${C_SNAP}$(ts) TAKEN ${step_snap} (kept until the next $3 here)"
+  echo -e "${C_SNAP}$(ts) TAKEN ${step_snap} (kept until the next good $3 here)"
+}
+
+# After a step succeeded: remove that step's older snapshots of the same root
+# disk, keeping $1 (the one just taken). $2 = suffix, $3 = purpose, as for
+# rootfs_snapshot. Nothing to do without a snapshot.
+prune_step_snapshots() {
+  local snap="$1" old
+  [[ -n "$snap" ]] || return 0
   while IFS= read -r old; do
-    [[ -z "$old" || "$old" == "$step_snap" ]] && continue
+    [[ -z "$old" || "$old" == "$snap" ]] && continue
     zfs destroy "$old" 2>/dev/null && echo -e "${C_SNAP}REMOVED ${old} (previous $3 snapshot)"
-  done < <(zfs list -H -t snapshot -o name -d 1 "$ds" 2>/dev/null | grep -E "@pve-update-[0-9]{8}-[0-9]{6}-$2\$")
+  done < <(zfs list -H -t snapshot -o name -d 1 "${snap%@*}" 2>/dev/null | grep -E "@pve-update-[0-9]{8}-[0-9]{6}-$2\$")
 }
 
 # Services running in CT $1, one per line (nothing on a CT without systemd).
@@ -784,14 +793,16 @@ hb_problem() {
   prev=$(grep -m1 'Started Homebridge v' <<< "$before")
   start=$(grep -m1 'Started Homebridge v' <<< "$st")
   [[ -n "$start" && "$start" != "$prev" ]] || { echo "no new start in its log"; return; }
-  if [[ "$start" != *"Started Homebridge v${hb_core} "* ]]; then
+  # hb_core is empty only when homebridge isn't in package.json: nothing to compare.
+  if [[ -n "$hb_core" && "$start" != *"Started Homebridge v${hb_core} "* ]]; then
     e="${start##*Started Homebridge v}"; echo "started ${e%% *}, expected ${hb_core}"; return
   fi
   e=$(grep -m1 -o 'ERROR LOADING PLUGIN [^:]*' <<< "$st")
   [[ -z "$e" ]] || { echo "$e"; return; }
   for e in "${hb_expect[@]}"; do
     grep -qF "Loaded plugin: ${e%|*}@" <<< "$before" || continue
-    grep -qF "Loaded plugin: ${e%|*}@${e##*|}" <<< "$st" || { echo "${e%|*}@${e##*|} not loaded"; return; }
+    # Whole version, up to the end of the line: @1.2.3 must not match @1.2.30.
+    [[ "$st"$'\n' == *"Loaded plugin: ${e%|*}@${e##*|}"$'\n'* ]] || { echo "${e%|*}@${e##*|} not loaded"; return; }
   done
   init=$(grep -c 'Initializing child bridge' <<< "$st")
   ok=$(grep -c 'Child bridge started successfully' <<< "$st")
@@ -1078,10 +1089,10 @@ emit_result() {
   [[ -n "$ct_no_path" ]] && no_path="$ctid ($ct_hostname): ${ct_no_path%, }"
   # scan_ct has no ct_conf_kept: only act_ct sets one.
   [[ -n "${ct_conf_kept:-}" ]] && kept="$ctid ($ct_hostname): ${ct_conf_kept}"
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$ct_pkg" \
+  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$ct_pkg" \
     "$ct_docker_updated" "$ct_docker_pinned" "$ct_docker_unknown" \
     "$ct_app_found" "$ct_app_behind" "$ct_app_unknown" "$failed" "$skipped" "$no_path" \
-    "$ct_todo" "$prio" "$kept" >> "$results_file"
+    "$ct_todo" "$prio" "$kept" "${ct_hb:-0}" "${ct_hb_found:-0}" "${ct_hb_unknown:-0}" >> "$results_file"
 }
 
 # What act_ct needs from scan_ct, written as 'declare' lines that act_ct sources
@@ -1091,7 +1102,7 @@ emit_result() {
 save_state() {
   declare -p ct_hostname pkg_manager extra_env ct_pkg ct_docker_pinned \
     ct_docker_unknown docker_local ct_app_found ct_app_behind ct_app_unknown ct_no_path ct_skipped \
-    ct_todo compose_files docker_todo hb_todo hb_owner hb_home hb_core hb_expect > "$state_file"
+    ct_todo compose_files docker_todo hb_todo hb_owner hb_home hb_core hb_expect ct_hb_found ct_hb_unknown > "$state_file"
 }
 
 # =============================================================================
@@ -1107,6 +1118,7 @@ scan_ct() {
   local CT_START; CT_START=$(date +%s)
   local ct_pkg=0 ct_docker_updated=0 ct_docker_pinned=0 ct_docker_unknown=0
   local ct_app_found=0 ct_app_behind=0 ct_app_unknown=0
+  local ct_hb=0 ct_hb_found=0 ct_hb_unknown=0   # Homebridge: queued, section shown, not checked
   local ct_no_path=""   # *arr apps nothing updates without a manual click
   local ct_skipped=""   # what needs the operator: a community script found, a hold
   local ct_error=false
@@ -1431,12 +1443,17 @@ scan_ct() {
       if [ ! -f "$d/package.json" ] || [ ! -d "$d/node_modules/homebridge" ]; then echo "#none"; exit 0; fi
       u=$(stat -c %U "$d"); h=$(getent passwd "$u" | cut -d: -f6)
       echo "#owner|$u|$h"
-      exec /opt/homebridge/bin/node -e "$1"' _ "$HB_PROBE" </dev/null 2>/dev/null)
+      # pct exec starts in /root, and Node resolves require() from the nearest
+      # package.json above the cwd: the owner can'"'"'t read /root.
+      cd /
+      exec runuser -u "$u" -- env HOME="${h:-/tmp}" /opt/homebridge/bin/node -e "$1"' _ "$HB_PROBE" </dev/null 2>/dev/null)
     hb_exit=$?
     if [[ "$hb_out" != "#none" ]]; then
+      ct_hb_found=1
       echo -e "${C_HB}$(ts) CHECKING HOMEBRIDGE"
       if [[ $hb_exit -ne 0 || "$hb_out" != "#owner|"* || "$hb_out" != *$'\n#done' ]]; then
         # Never guess: nothing is queued from a partial answer.
+        ct_hb_unknown=1
         echo -e "${C_HB}${YELLOW}⚠ NOT CHECKED${NC} — Homebridge check didn't finish"
       else
         local h_tag h_name h_inst h_latest h_action h_reason h_label
@@ -1460,7 +1477,8 @@ scan_ct() {
               echo -e "${C_HB}${h_label} ${CYAN}━▶${NC} ${h_latest}   ${YELLOW}⊘ HELD — ${h_reason}${NC}"
               ct_skipped="${ct_skipped:+$ct_skipped; }homebridge: ${h_name} ${h_latest} held (${h_reason})" ;;
             local)   echo -e "${C_HB}${h_label}   ${DIM}· LOCAL BUILD — not updated (${h_reason%% — *})${NC}" ;;
-            *)       echo -e "${C_HB}${WHITE}${h_name}${NC} ${h_inst}   ${YELLOW}⚠ NOT CHECKED${NC} — ${h_reason}" ;;
+            *)       ct_hb_unknown=$((ct_hb_unknown + 1))
+                     echo -e "${C_HB}${WHITE}${h_name}${NC} ${h_inst}   ${YELLOW}⚠ NOT CHECKED${NC} — ${h_reason}" ;;
           esac
           # Not updated: after a restart it must still load at the version it has.
           if [[ "$h_name" == "homebridge" ]]; then hb_core="$h_inst"
@@ -1469,6 +1487,7 @@ scan_ct() {
         done <<< "$hb_out"
         if [[ -z "$hb_owner" ]]; then
           echo -e "${C_HB}${YELLOW}⚠ NOT CHECKED${NC} — couldn't tell who owns /var/lib/homebridge; nothing queued"
+          ct_hb_unknown=$((ct_hb_unknown + 1))
           hb_todo=()
         fi
       fi
@@ -1481,6 +1500,7 @@ scan_ct() {
 # The end of every scan_ct that got as far as checking: decide whether the
 # apply has anything to do here, report, and save the state for act_ct.
 finish_scan() {
+  ct_hb=${#hb_todo[@]}
   if [[ "$ct_pkg" -gt 0 || ${#docker_todo[@]} -gt 0 || ${#hb_todo[@]} -gt 0 ]]; then
     ct_todo=1
   fi
@@ -1508,7 +1528,7 @@ act_ct() {
   # The check's Docker counts said what a pull would change; from the hook on,
   # these say what did. Until then ct_docker_unknown keeps the check's count,
   # which is what a CT that does nothing (or is deferred) reports.
-  local ct_error=false ct_docker_updated=0
+  local ct_error=false ct_docker_updated=0 ct_hb=0 pkg_failed=false
   local ct_fail_note="" ct_fail_prio=0   # what failed, and the push priority it needs
   if [[ "$ct_todo" != 1 ]]; then
     emit_result
@@ -1581,7 +1601,7 @@ exit $rc')
       echo -e "${C_PKG}${GREEN}✔ APPLIED — apt upgrades${NC}"
     else
       echo -e "${C_PKG}${RED}✖ FAULT — apt upgrade failed (exit $apt_exit)${NC}"
-      ct_error=true
+      ct_error=true pkg_failed=true
       add_fail_note "apt upgrade failed (exit $apt_exit)"
     fi
     kept=$(printf '%s\n' "$apt_output" | sed -n "s/^$KEPT_PREFIX //p")
@@ -1594,7 +1614,7 @@ exit $rc')
       echo -e "${C_PKG}${GREEN}✔ APPLIED — apk upgrades${NC}"
     else
       echo -e "${C_PKG}${RED}✖ FAULT — apk upgrade failed (exit $apk_exit)${NC}"
-      ct_error=true
+      ct_error=true pkg_failed=true
       add_fail_note "apk upgrade failed (exit $apk_exit)"
     fi
   fi
@@ -1721,7 +1741,9 @@ exit $rc')
         dk_down+="${dk_down:+, }${cname} (${dk_state:-gone})"
       fi
     done
-    if [[ -n "$dk_down" ]]; then
+    if [[ -z "$dk_down" ]]; then
+      prune_step_snapshots "$dk_snap" docker "container update"
+    else
       ct_error=true; ct_fail_prio=5
       if [[ -n "$dk_snap" ]]; then
         echo -e "${C_IND}Roll back: pct stop ${ctid}; zfs rollback -r ${dk_snap}; pct start ${ctid} (-r destroys any newer snapshots of it)"
@@ -1747,7 +1769,12 @@ exit $rc')
   # command the Homebridge UI runs), then a restart and a check that every
   # plugin and child bridge came back. Anything short of that rolls the root
   # disk back to the snapshot taken first.
-  if [[ ${#hb_todo[@]} -gt 0 ]]; then
+  if [[ ${#hb_todo[@]} -gt 0 && "$pkg_failed" == true ]]; then
+    # A failed apt run may have left the homebridge package (its Node) half
+    # configured: don't build on it.
+    echo -e "${C_HB}${YELLOW}⊘ SKIPPED — apt failed in this CT${NC}; Homebridge not touched, re-run once apt is fixed"
+    ct_skipped="${ct_skipped:+$ct_skipped; }homebridge update skipped (apt failed)"
+  elif [[ ${#hb_todo[@]} -gt 0 ]]; then
     echo -e "${C_HB}$(ts) UPDATING HOMEBRIDGE — ${hb_todo[*]}"
     rootfs_snapshot "$ctid" homebridge "Homebridge update"
     local hb_snap="$step_snap" hb_t0 hb_before hb_prev hb_now="" hb_why="" hb_log hb_npm_exit i
@@ -1794,6 +1821,8 @@ exit $rc')
     fi
     if [[ -z "$hb_why" ]]; then
       echo -e "${C_HB}${GREEN}✔ UPDATED${NC} — ${hb_todo[*]}"
+      ct_hb=${#hb_todo[@]}
+      prune_step_snapshots "$hb_snap" homebridge "Homebridge update"
     else
       echo -e "${C_HB}${RED}✖ FAULT — ${hb_why}${NC}"
       ct_error=true
@@ -1891,9 +1920,13 @@ tally_results() {
   TOTAL_PKG=$HOST_PKG
   TOTAL_DOCKER_UPDATED=0 TOTAL_DOCKER_PINNED=0 TOTAL_DOCKER_UNKNOWN=0
   TOTAL_APP_FOUND=0 TOTAL_APP_BEHIND=0 TOTAL_APP_UNKNOWN=0 TOTAL_TODO_CTS=0
+  TOTAL_HB=0 TOTAL_HB_FOUND=0 TOTAL_HB_UNKNOWN=0
   FAILED_CTS=() SKIPPED_CTS=() NO_PATH_APPS=() CONF_KEPT=() FAIL_PRIO=0
-  local r_pkg r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio r_kept
-  while IFS='|' read -r r_pkg r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio r_kept; do
+  local r_pkg r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio r_kept r_hb r_hb_found r_hb_unk
+  while IFS='|' read -r r_pkg r_dock_upd r_dock_pin r_dock_unk r_app_found r_app_behind r_app_unk r_failed r_skipped r_no_path r_todo r_prio r_kept r_hb r_hb_found r_hb_unk; do
+    TOTAL_HB=$((TOTAL_HB + ${r_hb:-0}))
+    TOTAL_HB_FOUND=$((TOTAL_HB_FOUND + ${r_hb_found:-0}))
+    TOTAL_HB_UNKNOWN=$((TOTAL_HB_UNKNOWN + ${r_hb_unk:-0}))
     TOTAL_PKG=$((TOTAL_PKG + r_pkg))
     TOTAL_DOCKER_UPDATED=$((TOTAL_DOCKER_UPDATED + r_dock_upd))
     TOTAL_DOCKER_PINNED=$((TOTAL_DOCKER_PINNED + r_dock_pin))
@@ -1985,6 +2018,14 @@ print_summary() {
       row+="${sep}${YELLOW}ARR UNCHECKED ${TOTAL_APP_UNKNOWN}${NC}"
     fi
   fi
+  # Homebridge only on hosts that run it: like IMG, what an apply would install
+  # (check) or did (after the apply).
+  if [[ "$TOTAL_HB_FOUND" -gt 0 ]]; then
+    row+="${sep}${CYAN}HB${NC} ${WHITE}${TOTAL_HB}${NC}"
+    if [[ "$TOTAL_HB_UNKNOWN" -gt 0 ]]; then
+      row+="${sep}${YELLOW}HB UNCHECKED ${TOTAL_HB_UNKNOWN}${NC}"
+    fi
+  fi
 
   echo ""
   local head="${DIM}━━${NC} ${WHITE}STATUS BOARD${NC} ${CYAN}// ${title}${NC} "
@@ -1992,11 +2033,12 @@ print_summary() {
   echo -e "$row"
   # Until the apply has run, IMG counts what a pull WOULD change; after it,
   # what a pull did.
-  local img_note="images with updates"
-  [[ "$MODE" == "apply" && "$1" != "pending" ]] && img_note="images updated"
+  local img_note="images with updates" hb_note="Homebridge packages with updates"
+  [[ "$MODE" == "apply" && "$1" != "pending" ]] && img_note="images updated" hb_note="Homebridge packages updated"
   echo -e " ${DIM}IMG = ${img_note} · PIN = pinned (manual bump) · HOLD = skipped · FAULT = failed${NC}"
+  [[ "$TOTAL_HB_FOUND" -gt 0 ]] && echo -e " ${DIM}HB = ${hb_note}${NC}"
   echo -e " ${CYAN}UNITS${NC} ${#CTS[@]} scanned · ${CYAN}PVE HOST${NC} $([[ "$INCLUDE_HOST" == true ]] && echo included || echo skipped) · ${CYAN}ELAPSED${NC} ${TOTAL_ELAPSED}s"
-  [[ "$TOTAL_DOCKER_UNKNOWN" -gt 0 || "$TOTAL_APP_UNKNOWN" -gt 0 ]] && \
+  [[ "$TOTAL_DOCKER_UNKNOWN" -gt 0 || "$TOTAL_APP_UNKNOWN" -gt 0 || "$TOTAL_HB_UNKNOWN" -gt 0 ]] && \
     echo -e " ${DIM}UNCHECKED: see the per-container detail above${NC}"
 
   if [[ "$HOST_FAILED" == true ]]; then

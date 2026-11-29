@@ -620,6 +620,83 @@ check "updated"                     has "$S/out" "UPDATED — "
 check "cut off, not waited out (${took}s)" test "$took" -lt 45
 end
 
+# --- 53. Plugin version must match exactly, not as a prefix ------------------
+begin "homebridge plugin loaded at 3.2.40 when 3.2.4 was expected: rolled back"
+hb_apply_setup; hb_log 2.5.1 3.2.40 200 10:15 > "$S/hb_log_after"
+run
+check "exit 1"                      equals "$RC" 1
+check "rolled back"                 has "$S/calls.log" "^zfs rollback -r .*-homebridge$"
+check "push names it"               has "$S/curl.body" "homebridge-lutron@3\.2\.4 not loaded"
+end
+
+# --- 54. The Homebridge check runs as the storage owner ----------------------
+begin "homebridge check runs node and npm as the storage owner"
+hb_probe_mixed
+run --no-update-check "$CT"
+check "runuser to the owner"        has "$S/calls.log" 'exec runuser -u "\$u" -- env HOME="\$\{h:-/tmp\}" /opt/homebridge/bin/node'
+check "from a dir the owner can read" has "$S/calls.log" '^ *cd / *$'
+end
+
+# --- 55. homebridge not listed in package.json: plugins still verified -------
+begin "homebridge missing from package.json dependencies: plugin update verified"
+hb_apply_setup
+printf '%s\n' "#owner|homebridge|/home/homebridge" "pkg|@homebridge-plugins/homebridge-lutron|3.2.3|3.2.4|update|" \
+  "pkg|@xenuiswatching/homebridge-hubspace|2.3.3||local|installed from file — not updated" "#done" > "$S/hb_probe"
+run
+check "exit 0"                      equals "$RC" 0
+check "updated"                     has "$S/out" "UPDATED — @homebridge-plugins/homebridge-lutron@3\.2\.4$"
+end
+
+# --- 56. Docker failure keeps the previous -docker snapshot ------------------
+begin "docker container down after its update: the previous -docker snapshot is kept"
+touch "$S/docker"; echo restarting > "$S/docker_state"
+printf '%s\n' "VM-Pool/subvol-$CT-disk-0@pve-update-20261101-010101-docker" > "$S/snapshots"
+run
+check "exit 1"                      equals "$RC" 1
+check "previous kept"               has "$S/snapshots" "20261101-010101-docker$"
+check "new one kept"                equals "$(grep -c -- '-docker$' "$S/snapshots")" 2
+end
+
+# --- 57. Homebridge failure keeps the previous -homebridge snapshot ----------
+begin "homebridge failure: rolled back, the previous -homebridge snapshot is kept"
+hb_apply_setup; echo fail > "$S/hb_npm"
+printf '%s\n' "VM-Pool/subvol-$CT-disk-0@pve-update-20261101-010101-homebridge" > "$S/snapshots"
+run
+check "exit 1"                      equals "$RC" 1
+check "rolled back to the new one"  has "$S/calls.log" "^zfs rollback -r .*-[0-9]{8}-[0-9]{6}-homebridge$"
+check "previous kept"               has "$S/snapshots" "20261101-010101-homebridge$"
+end
+
+# --- 58. apt failed in the CT: Homebridge step skipped -----------------------
+begin "apt failure in a Homebridge CT: Homebridge not touched, listed as a skip"
+hb_apply_setup; touch "$S/apt_pending" "$S/apt_fail"
+run
+check "exit 1"                      equals "$RC" 1
+check "no npm install"              hasnt "$S/calls.log" "npm install"
+check "no snapshot"                 hasnt "$S/calls.log" "^zfs snapshot"
+check "card says skipped"           has "$S/out" "SKIPPED — apt failed in this CT"
+check "board lists it"              has "$S/out" "$CT \(profilarr\): homebridge update skipped \(apt failed\)"
+end
+
+# --- 59. Status board counts Homebridge ----------------------------------------
+begin "status board: HB counts pending, then updated; HB UNCHECKED when the check didn't finish"
+hb_probe_mixed
+run --no-update-check "$CT"
+check "check: HB 2"                 has "$S/out" "│  HB 2( |$)"
+check "legend explains HB"          has "$S/out" "HB = Homebridge packages with updates"
+end
+begin "status board after a Homebridge apply: HB updated count"
+hb_apply_setup
+run
+check "apply: HB 2"                 equals "$(grep -c '│  HB 2' "$S/out")" 2
+check "legend says updated"         has "$S/out" "HB = Homebridge packages updated"
+end
+begin "status board: HB UNCHECKED when the Homebridge check didn't finish"
+touch "$S/hb"; echo 124 > "$S/hb_probe_exit"
+run --no-update-check "$CT"
+check "HB UNCHECKED 1"              has "$S/out" "HB UNCHECKED 1"
+end
+
 echo ""
 echo "passed: $PASS  failed: $FAIL"
 for n in "${FAILED_NAMES[@]}"; do echo "  ✘ $n"; done

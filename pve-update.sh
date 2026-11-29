@@ -45,6 +45,10 @@
 #   3. Docker: detect running containers, pull new images, and recreate only
 #      the containers still running an older image (--apply). Locally built
 #      images and failed pulls are reported, never recreated.
+#   4. Homebridge (homebridge apt package): update Homebridge and its npm
+#      plugins in /var/lib/homebridge to npm's latest (--apply) — never a
+#      Homebridge major, a plugin major only when its engines fit, never a
+#      plugin installed from a file/git/URL. Restart, verify, roll back on failure.
 #   A community script (/usr/bin/update) is never run: the CT card and the board
 #   flag it, so an app installed that way is updated by hand.
 #
@@ -112,6 +116,7 @@ C_PKG="${BAR} ${CYAN}PKG${NC}  "
 C_ARR="${BAR} ${CYAN}ARR${NC}  "
 C_CS="${BAR} ${CYAN}CS${NC}   "
 C_DKR="${BAR} ${CYAN}DKR${NC}  "
+C_HB="${BAR} ${CYAN}HB${NC}   "
 C_HOOK="${BAR} ${CYAN}HOOK${NC} "
 C_SNAP="${BAR} ${CYAN}SNAP${NC} "
 C_SYS="${BAR} ${CYAN}SYS${NC}  "
@@ -840,7 +845,6 @@ echo "#done"
 #   minor/patch releases always are.
 # HB_DIR, HB_NPM, HB_SEMVER and HB_NODE_VERSION override the paths and the Node
 # version for tests/hb-probe.test.mjs.
-# shellcheck disable=SC2034  # TEMP until the check step (Task 4) uses it
 HB_PROBE=$(cat <<'JS'
 'use strict';
 const fs = require('fs');
@@ -934,7 +938,7 @@ emit_result() {
 save_state() {
   declare -p ct_hostname pkg_manager extra_env ct_pkg ct_docker_pinned \
     ct_docker_unknown docker_local ct_app_found ct_app_behind ct_app_unknown ct_no_path ct_skipped \
-    ct_todo compose_files docker_todo > "$state_file"
+    ct_todo compose_files docker_todo hb_todo hb_owner hb_home hb_core hb_expect > "$state_file"
 }
 
 # =============================================================================
@@ -958,6 +962,8 @@ scan_ct() {
   # Set by the steps below and handed to act_ct. Declared up front so an
   # --apt-only run, which stops after step 1, still saves all of them.
   local compose_files=""
+  local hb_owner="" hb_home="" hb_core=""   # Homebridge: storage owner, core after the apply
+  local -a hb_todo=() hb_expect=()          # name@ver to install; name|ver each plugin must load at
   local docker_local=0      # locally built images: nothing to pull, never checked
   local -a docker_todo=()   # name|image of each container the apply pulls for
 
@@ -1260,13 +1266,69 @@ scan_ct() {
     fi
   fi
 
+  # =========================================================================
+  # 4. HOMEBRIDGE  (core + plugins: npm in /var/lib/homebridge)
+  # =========================================================================
+  # Only where the homebridge apt package is installed (its Node and npm are
+  # what HB_PROBE runs with). A different layout prints '#none': no section.
+  if [[ "${has_homebridge:-no}" == "yes" ]]; then
+    local hb_out hb_exit
+    hb_out=$(timeout 180 pct exec "$ctid" -- sh -c '
+      d=/var/lib/homebridge
+      if [ ! -f "$d/package.json" ] || [ ! -d "$d/node_modules/homebridge" ]; then echo "#none"; exit 0; fi
+      u=$(stat -c %U "$d"); h=$(getent passwd "$u" | cut -d: -f6)
+      echo "#owner|$u|$h"
+      exec /opt/homebridge/bin/node -e "$1"' _ "$HB_PROBE" </dev/null 2>/dev/null)
+    hb_exit=$?
+    if [[ "$hb_out" != "#none" ]]; then
+      echo -e "${C_HB}$(ts) CHECKING HOMEBRIDGE"
+      if [[ $hb_exit -ne 0 || "$hb_out" != "#owner|"* || "$hb_out" != *$'\n#done' ]]; then
+        # Never guess: nothing is queued from a partial answer.
+        echo -e "${C_HB}${YELLOW}⚠ NOT CHECKED${NC} — Homebridge check didn't finish"
+      else
+        local h_tag h_name h_inst h_latest h_action h_reason h_label
+        while IFS='|' read -r h_tag h_name h_inst h_latest h_action h_reason; do
+          if [[ "$h_tag" == "#owner" ]]; then hb_owner="$h_name" hb_home="$h_inst"; continue; fi
+          [[ "$h_tag" == "pkg" ]] || continue
+          h_label="${WHITE}${h_name}${NC} ${h_inst}"
+          case "$h_action" in
+            update)
+              hb_todo+=("${h_name}@${h_latest}")
+              [[ "$h_name" == "homebridge" ]] && hb_core="$h_latest" || hb_expect+=("${h_name}|${h_latest}")
+              echo -e "${C_HB}${h_label} ${CYAN}━▶${NC} ${GREEN}${h_latest}${NC}   ${YELLOW}▲ PENDING${NC}"
+              if [[ "$MODE" == "apply" ]]; then
+                echo -e "${C_IND}→ installed in the apply step, then Homebridge restarts and is checked"
+              else
+                echo -e "${C_IND}→ run with --apply to install it"
+              fi
+              continue ;;
+            current) echo -e "${C_HB}${h_label}   ${GREEN}✔ CURRENT${NC}" ;;
+            held)
+              echo -e "${C_HB}${h_label} ${CYAN}━▶${NC} ${h_latest}   ${YELLOW}⊘ HELD — ${h_reason}${NC}"
+              ct_skipped="${ct_skipped:+$ct_skipped; }homebridge: ${h_name} ${h_latest} held (${h_reason})" ;;
+            local)   echo -e "${C_HB}${h_label}   ${DIM}· LOCAL BUILD — not updated (${h_reason%% — *})${NC}" ;;
+            *)       echo -e "${C_HB}${WHITE}${h_name}${NC} ${h_inst}   ${YELLOW}⚠ NOT CHECKED${NC} — ${h_reason}" ;;
+          esac
+          # Not updated: after a restart it must still load at the version it has.
+          if [[ "$h_name" == "homebridge" ]]; then hb_core="$h_inst"
+          elif [[ -n "$h_inst" ]]; then hb_expect+=("${h_name}|${h_inst}")
+          fi
+        done <<< "$hb_out"
+        if [[ -z "$hb_owner" ]]; then
+          echo -e "${C_HB}${YELLOW}⚠ NOT CHECKED${NC} — couldn't tell who owns /var/lib/homebridge; nothing queued"
+          hb_todo=()
+        fi
+      fi
+    fi
+  fi
+
   finish_scan
 }
 
 # The end of every scan_ct that got as far as checking: decide whether the
 # apply has anything to do here, report, and save the state for act_ct.
 finish_scan() {
-  if [[ "$ct_pkg" -gt 0 || ${#docker_todo[@]} -gt 0 ]]; then
+  if [[ "$ct_pkg" -gt 0 || ${#docker_todo[@]} -gt 0 || ${#hb_todo[@]} -gt 0 ]]; then
     ct_todo=1
   fi
   card_close $(( $(date +%s) - CT_START ))

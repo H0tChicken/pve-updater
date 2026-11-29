@@ -361,6 +361,59 @@ check "no automatic path"           has "$S/out" "No automatic update path"
 check "no community-script talk (2)" hasnt "$S/out" "community script"
 end
 
+# A Homebridge check with two updates (one a scoped plugin), a held plugin
+# major and a local build, for the Homebridge scenarios.
+hb_probe_mixed() {
+  touch "$S/hb"
+  cat > "$S/hb_probe" <<'EOF'
+#owner|homebridge|/home/homebridge
+pkg|homebridge|2.5.0|2.5.1|update|
+pkg|@homebridge-plugins/homebridge-lutron|3.2.3|3.2.4|update|
+pkg|homebridge-x|1.0.0|2.0.0|held|2.0.0 needs Homebridge ^3.0.0
+pkg|@xenuiswatching/homebridge-hubspace|2.3.3||local|installed from file — not updated
+#done
+EOF
+}
+
+# --- 33. Homebridge check: what it would do, nothing installed ---------------
+begin "homebridge check: pending, held and local shown; held is a skip; nothing installed"
+hb_probe_mixed
+run --no-update-check "$CT"
+check "exit 0"                      equals "$RC" 0
+check "section header"              has "$S/out" "CHECKING HOMEBRIDGE"
+check "core pending"                has "$S/out" "homebridge.* 2\.5\.0 ━▶ .*2\.5\.1.*PENDING"
+check "scoped plugin pending"       has "$S/out" "@homebridge-plugins/homebridge-lutron.* 3\.2\.3 ━▶ .*3\.2\.4.*PENDING"
+check "held plugin"                 has "$S/out" "homebridge-x.*⊘ HELD — 2\.0\.0 needs Homebridge \^3\.0\.0"
+check "local build"                 has "$S/out" "@xenuiswatching/homebridge-hubspace.*LOCAL BUILD — not updated"
+check "held is a skip on the board" has "$S/out" "$CT \(profilarr\): homebridge: homebridge-x 2\.0\.0 held \(2\.0\.0 needs Homebridge \^3\.0\.0\)"
+check "nothing installed"           hasnt "$S/calls.log" "npm install"
+end
+
+# --- 34. Homebridge package without the usual storage dir: no section --------
+begin "homebridge package but no /var/lib/homebridge layout: no Homebridge section"
+touch "$S/hb"; echo "#none" > "$S/hb_probe"
+run --no-update-check "$CT"
+check "exit 0"                      equals "$RC" 0
+check "no section"                  hasnt "$S/out" "HOMEBRIDGE"
+end
+
+# --- 35. Homebridge check didn't finish: NOT CHECKED, nothing queued ---------
+begin "homebridge check that didn't finish: NOT CHECKED, nothing to apply"
+touch "$S/hb"; echo 124 > "$S/hb_probe_exit"
+run
+check "exit 0"                      equals "$RC" 0
+check "not checked"                 has "$S/out" "NOT CHECKED — Homebridge check didn't finish"
+check "nothing to apply"            has "$S/out" "NOTHING TO APPLY"
+end
+
+# --- 36. --apt-only: no Homebridge check -------------------------------------
+begin "--apt-only skips the Homebridge check"
+hb_probe_mixed; touch "$S/apt_pending"
+run --apply -y --apt-only --no-update-check "$CT"
+check "exit 0"                      equals "$RC" 0
+check "no probe"                    hasnt "$S/calls.log" "#owner\|"
+end
+
 echo ""
 echo "passed: $PASS  failed: $FAIL"
 for n in "${FAILED_NAMES[@]}"; do echo "  ✘ $n"; done

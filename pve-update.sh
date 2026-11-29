@@ -822,6 +822,91 @@ done
 echo "#done"
 '
 
+# =============================================================================
+# HOMEBRIDGE  (core + plugins: npm dependencies of the storage dir)
+# =============================================================================
+# Runs inside a CT with the homebridge apt package, under its own Node
+# (node -e "$HB_PROBE"), and decides for each dependency in
+# /var/lib/homebridge/package.json what the apply may do. Read-only: it reads
+# package.json and node_modules/*/package.json and asks the registry with
+# 'npm view <name>@latest version engines --json' (30 s per package). One line
+# per dependency, Homebridge itself first, then '#done':
+#   pkg|name|installed|latest|update / current / held / local / unknown|reason
+# - a spec that isn't a semver range (file:, git, a URL, a dist-tag) is a local
+#   or pinned build: 'local', never looked up, never updated;
+# - Homebridge itself: a newer major is 'held' (it breaks plugins broadly);
+# - a plugin's newer major is an 'update' only when its engines accept the
+#   Homebridge this run leaves behind and the CT's Node, else 'held';
+#   minor/patch releases always are.
+# HB_DIR, HB_NPM, HB_SEMVER and HB_NODE_VERSION override the paths and the Node
+# version for tests/hb-probe.test.mjs.
+HB_PROBE=$(cat <<'JS'
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { execFileSync } = require('child_process');
+const env = process.env;
+const dir = env.HB_DIR || '/var/lib/homebridge';
+const npm = env.HB_NPM || '/opt/homebridge/bin/npm';
+const semver = require(env.HB_SEMVER || '/opt/homebridge/lib/node_modules/npm/node_modules/semver');
+const nodeVersion = env.HB_NODE_VERSION || process.version;
+const clean = (s) => String(s == null ? '' : s).replace(/[|\r\n]/g, ' ');
+const say = (...f) => console.log(['pkg', ...f].map(clean).join('|'));
+
+function installedVersion(name) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(dir, 'node_modules', name, 'package.json'), 'utf8')).version || '';
+  } catch (e) {
+    return '';
+  }
+}
+function localKind(spec) {
+  if (/^(file|link):/.test(spec)) return 'file';
+  if (/^(git|git\+[a-z]+|github|gitlab|bitbucket):/.test(spec) || /^[^@/\s:]+\/[^/\s]+$/.test(spec)) return 'git';
+  if (/^https?:/.test(spec)) return 'url';
+  return 'tag';
+}
+function latest(name) {
+  try {
+    const out = execFileSync(npm, ['view', name + '@latest', 'version', 'engines', '--json'],
+      { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const v = JSON.parse(out);
+    if (typeof v === 'string') return { version: v, engines: {} };
+    if (v && typeof v.version === 'string') return { version: v.version, engines: v.engines || {} };
+  } catch (e) { /* unreachable registry, unknown package, bad JSON */ }
+  return null;
+}
+
+const deps = JSON.parse(fs.readFileSync(path.join(dir, 'package.json'), 'utf8')).dependencies || {};
+const names = Object.keys(deps).sort((a, b) => (a === 'homebridge' ? -1 : b === 'homebridge' ? 1 : 0));
+let core = installedVersion('homebridge');   // the Homebridge this run leaves behind
+for (const name of names) {
+  const spec = String(deps[name]);
+  const inst = installedVersion(name);
+  if (!semver.validRange(spec)) { say(name, inst, '', 'local', `installed from ${localKind(spec)} — not updated`); continue; }
+  if (!semver.valid(inst)) { say(name, '', '', 'unknown', 'not installed'); continue; }
+  const l = latest(name);
+  if (!l || !semver.valid(l.version)) { say(name, inst, '', 'unknown', "registry didn't answer"); continue; }
+  if (!semver.gt(l.version, inst)) { say(name, inst, l.version, 'current', ''); continue; }
+  const major = semver.major(l.version) > semver.major(inst);
+  if (name === 'homebridge') {
+    if (major) { say(name, inst, l.version, 'held', `new major ${l.version} — update Homebridge by hand`); continue; }
+    core = l.version;
+  } else if (major) {
+    const e = l.engines || {};
+    if (e.homebridge && !(semver.valid(core) && semver.satisfies(core, e.homebridge))) {
+      say(name, inst, l.version, 'held', `${l.version} needs Homebridge ${e.homebridge}`); continue;
+    }
+    if (e.node && !semver.satisfies(nodeVersion, e.node)) {
+      say(name, inst, l.version, 'held', `${l.version} needs Node ${e.node}`); continue;
+    }
+  }
+  say(name, inst, l.version, 'update', '');
+}
+console.log('#done');
+JS
+)
+
 # Append one CT's line to $results_file. Called from inside scan_ct and act_ct
 # and reads their locals (bash scoping is dynamic), so the column order — which
 # tally_results reads back — lives only here.

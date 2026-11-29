@@ -1,0 +1,18 @@
+#!/usr/bin/env node
+// Test double for 'npm view <name>@latest version engines --json', for
+// tests/hb-probe.test.mjs. The registry is the JSON file $HB_FAKE_REGISTRY:
+//   { "<name>": { "version": "1.2.3", "engines": { ... } } | "fail" }
+// Like real npm, a package without engines prints a bare version string.
+// Every call's argv is appended to $HB_FAKE_CALLS, one line each.
+const fs = require('fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.HB_FAKE_CALLS, args.join(' ') + '\n');
+if (args[0] !== 'view') process.exit(2);
+const name = args[1].replace(/@latest$/, '');
+const reg = JSON.parse(fs.readFileSync(process.env.HB_FAKE_REGISTRY, 'utf8'));
+const e = reg[name];
+if (!e || e === 'fail') {
+  process.stderr.write('npm error code E404\n');
+  process.exit(1);
+}
+process.stdout.write(JSON.stringify(e.engines ? { version: e.version, engines: e.engines } : e.version) + '\n');
